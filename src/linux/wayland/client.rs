@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: pointer frames without axis_source scroll too (PAR-14).
 use std::{
     cell::{RefCell, RefMut},
     hash::Hash,
@@ -30,7 +31,6 @@ use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_ini
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
-use wayland_client::protocol::wl_pointer::AxisSource;
 use wayland_client::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output, wl_region,
 };
@@ -397,7 +397,6 @@ pub(crate) struct WaylandClientState {
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
-    axis_source: AxisSource,
     pub mouse_location: Option<Point<Pixels>>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
@@ -1123,7 +1122,6 @@ impl WaylandConnection {
             },
             capslock: Capslock { on: false },
             scroll_event_received: false,
-            axis_source: AxisSource::Wheel,
             mouse_location: None,
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
@@ -2360,6 +2358,20 @@ fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
     })
 }
 
+// Chosen by whether the frame has wheel steps rather than by axis_source,
+// which a compositor may leave out and which describes only the frame it
+// arrives in: KWin's fake input and its EIS scroll_delta send frames with
+// neither axis_source nor axis_value120 (PAR-14). A wheel frame carries axis
+// as well, so its steps come first.
+fn frame_scroll_delta(
+    continuous: Option<Point<Pixels>>,
+    discrete: Option<Point<f32>>,
+) -> Option<ScrollDelta> {
+    discrete
+        .map(ScrollDelta::Lines)
+        .or(continuous.map(ScrollDelta::Pixels))
+}
+
 impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2593,19 +2605,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
 
             // Axis Events
-            wl_pointer::Event::AxisSource {
-                axis_source: WEnum::Value(axis_source),
-            } => {
-                state.axis_source = axis_source;
-            }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(axis),
                 value,
                 ..
             } => {
-                if state.axis_source == AxisSource::Wheel {
-                    return;
-                }
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -2689,26 +2693,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             wl_pointer::Event::Frame => {
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
-                    let continuous = state.continuous_scroll_delta.take();
-                    let discrete = state.discrete_scroll_delta.take();
-                    if let Some(continuous) = continuous {
-                        if let Some(window) = state.mouse_focused_window.clone() {
-                            let input = PlatformInput::Scroll(ScrollEvent {
-                                position: state.mouse_location.unwrap(),
-                                delta: ScrollDelta::Pixels(continuous),
-                                modifiers: state.modifiers,
-                                touch_phase: TouchPhase::Moved,
-                                source: ScrollSource::Pointer,
-                            });
-                            drop(state);
-                            window.handle_input(input);
-                        }
-                    } else if let Some(discrete) = discrete
+                    let delta = frame_scroll_delta(
+                        state.continuous_scroll_delta.take(),
+                        state.discrete_scroll_delta.take(),
+                    );
+                    if let Some(delta) = delta
                         && let Some(window) = state.mouse_focused_window.clone()
                     {
                         let input = PlatformInput::Scroll(ScrollEvent {
                             position: state.mouse_location.unwrap(),
-                            delta: ScrollDelta::Lines(discrete),
+                            delta,
                             modifiers: state.modifiers,
                             touch_phase: TouchPhase::Moved,
                             source: ScrollSource::Pointer,
@@ -3205,6 +3199,29 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn frame_scroll_prefers_wheel_steps() {
+        let delta = frame_scroll_delta(Some(point(px(0.0), px(-45.0))), Some(point(0.0, -3.0)));
+        let Some(ScrollDelta::Lines(lines)) = delta else {
+            panic!("expected lines, got {delta:?}");
+        };
+        assert_eq!(lines, point(0.0, -3.0));
+    }
+
+    #[test]
+    fn frame_scroll_without_wheel_steps_is_in_pixels() {
+        let delta = frame_scroll_delta(Some(point(px(0.0), px(-225.0))), None);
+        let Some(ScrollDelta::Pixels(pixels)) = delta else {
+            panic!("expected pixels, got {delta:?}");
+        };
+        assert_eq!(pixels, point(px(0.0), px(-225.0)));
+    }
+
+    #[test]
+    fn frame_without_scroll_sends_nothing() {
+        assert!(frame_scroll_delta(None, None).is_none());
     }
 
     #[derive(Clone)]
