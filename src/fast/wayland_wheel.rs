@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: only frames with a count of notches are a wheel's (PAR-14).
 //! Scrolls a wheel by its motion when the compositor's count of notches leaves motion out.
 //!
 //! Before `wl_seat` 8 a wheel frame carries `wl_pointer.axis_discrete`, a whole count of notches,
@@ -15,7 +16,7 @@
 //! frames always count their notches scrolls exactly as upstream.
 
 use gpui::{Point, point};
-use wayland_client::protocol::wl_pointer::{self, AxisSource};
+use wayland_client::protocol::wl_pointer;
 
 use crate::linux::{SCROLL_LINES, WaylandClientState};
 
@@ -26,7 +27,7 @@ const WHEEL_AXIS_STEP: f32 = 10.0;
 /// One frame of wheel events, and whether the compositor has reported motion its count left out.
 #[derive(Default)]
 pub(crate) struct WheelScroll {
-    /// This frame's `axis` motion on a wheel, in axis units, with the scroll direction applied.
+    /// This frame's `axis` motion, a wheel's or not, in axis units, with the scroll direction applied.
     motion: Option<Point<f32>>,
     /// This frame carried `axis_discrete` or `axis_value120`.
     notches: bool,
@@ -36,11 +37,9 @@ pub(crate) struct WheelScroll {
     motion_is_the_measure: bool,
 }
 
-/// Keeps a wheel's `wl_pointer.axis` motion, which upstream drops, for [`frame`].
+/// Keeps `wl_pointer.axis` motion for [`frame`], which tells a wheel's from the rest: axis_source
+/// is optional and may come after the axis it describes.
 pub(crate) fn axis(state: &mut WaylandClientState, axis: wl_pointer::Axis, value: f64) {
-    if state.axis_source != AxisSource::Wheel {
-        return;
-    }
     // As upstream's `axis_discrete` handler: Shift turns the wheel horizontal.
     let axis = if state.modifiers.shift {
         wl_pointer::Axis::HorizontalScroll
@@ -78,10 +77,11 @@ pub(crate) fn frame(
         std::mem::take(&mut wheel.notches),
         std::mem::take(&mut wheel.value120),
     );
-    let Some(motion) = motion.filter(|_| !value120) else {
+    // Without a count of notches the frame is not a wheel's, and client.rs scrolls it by pixels.
+    let Some(motion) = motion.filter(|_| notches && !value120) else {
         return notch_lines;
     };
-    let counted = notches && notch_lines.is_some_and(|lines| lines.x != 0.0 || lines.y != 0.0);
+    let counted = notch_lines.is_some_and(|lines| lines.x != 0.0 || lines.y != 0.0);
     if !counted && (motion.x != 0.0 || motion.y != 0.0) {
         wheel.motion_is_the_measure = true;
     }
@@ -165,6 +165,18 @@ mod tests {
         assert!(
             (total + SCROLL_LINES).abs() < 1e-4,
             "one notch down scrolled {total} lines"
+        );
+    }
+
+    #[test]
+    fn motion_without_a_count_is_not_a_wheels() {
+        // A touchpad, KWin's fake input or its EIS scroll_delta: pixels, and the wheel after it
+        // still scrolls by its count.
+        let mut wheel = WheelScroll::default();
+        assert_eq!(wheel_frame(&mut wheel, None, None, 75.0), None);
+        assert_eq!(
+            wheel_frame(&mut wheel, Some(1), None, 15.0),
+            Some(point(0.0, -SCROLL_LINES))
         );
     }
 
