@@ -1,6 +1,7 @@
 // Modified by Longbridge for gpui-fast.
 // Modified for parasol: pointer frames without axis_source scroll too (PAR-14).
 // Modified for parasol: key repeat waits for the compositor (PAR-31).
+// Modified for parasol: seat devices follow their capability, the text input the seat (PAR-33).
 use std::{
     cell::{RefCell, RefMut},
     hash::Hash,
@@ -367,6 +368,7 @@ pub(crate) struct WaylandClientState {
     pub gpu_context: GpuContext,
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
+    seat_capabilities: wl_seat::Capability,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
@@ -964,6 +966,76 @@ impl WaylandClientState {
             scale,
         );
     }
+
+    fn add_keyboard(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<WaylandClientStatePtr>) {
+        self.wl_keyboard = Some(seat.get_keyboard(qh, ()));
+    }
+
+    fn remove_keyboard(&mut self) {
+        if let Some(wl_keyboard) = self.wl_keyboard.take() {
+            wl_keyboard.release();
+            // The events still on their way to the released keyboard are
+            // dropped, the held key's release among them.
+            self.repeat.stop();
+        }
+    }
+
+    fn add_pointer(&mut self, seat: &wl_seat::WlSeat, qh: &QueueHandle<WaylandClientStatePtr>) {
+        let pointer = seat.get_pointer(qh, ());
+
+        self.cursor_shape_device = self
+            .globals
+            .cursor_shape_manager
+            .as_ref()
+            .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
+
+        self.pinch_gesture = self.globals.gesture_manager.as_ref().map(
+            |gesture_manager: &zwp_pointer_gestures_v1::ZwpPointerGesturesV1| {
+                gesture_manager.get_pinch_gesture(&pointer, qh, ())
+            },
+        );
+
+        self.wl_pointer = Some(pointer);
+    }
+
+    fn remove_pointer(&mut self) -> Option<(WaylandWindowStatePtr, PlatformInput)> {
+        if let Some(pinch_gesture) = self.pinch_gesture.take()
+            && pinch_gesture.version() >= zwp_pointer_gesture_pinch_v1::REQ_DESTROY_SINCE
+        {
+            pinch_gesture.destroy();
+        }
+        if let Some(cursor_shape_device) = self.cursor_shape_device.take() {
+            cursor_shape_device.destroy();
+        }
+        if let Some(wl_pointer) = self.wl_pointer.take() {
+            wl_pointer.release();
+        }
+        // KWin takes the pointer capability away without a leave first, and
+        // set_cursor_style reaches for the wl_pointer while a window thinks
+        // the pointer is over it.
+        self.pointer_left()
+    }
+
+    fn pointer_left(&mut self) -> Option<(WaylandWindowStatePtr, PlatformInput)> {
+        let window = self.mouse_focused_window.take()?;
+        let input = PlatformInput::MouseExited(MouseExitEvent {
+            position: self.mouse_location.unwrap(),
+            pressed_button: self.button_pressed,
+            modifiers: self.modifiers,
+        });
+        self.mouse_location = None;
+        self.button_pressed = None;
+        self.cursor_hidden_window = None;
+        Some((window, input))
+    }
+
+    fn destroy_text_input(&mut self) {
+        if let Some(text_input) = self.text_input.take() {
+            text_input.destroy();
+            self.ime_pre_edit = None;
+            self.composing = false;
+        }
+    }
 }
 
 /// A connection to the Wayland compositor.
@@ -1039,6 +1111,25 @@ fn wl_seat_version(version: u32) -> anyhow::Result<u32> {
     }
 
     Ok(version.clamp(WL_SEAT_MIN_VERSION, WL_SEAT_MAX_VERSION))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapabilityChange {
+    Gained,
+    Lost,
+    Unchanged,
+}
+
+fn capability_change(
+    old: wl_seat::Capability,
+    new: wl_seat::Capability,
+    capability: wl_seat::Capability,
+) -> CapabilityChange {
+    match (old.contains(capability), new.contains(capability)) {
+        (false, true) => CapabilityChange::Gained,
+        (true, false) => CapabilityChange::Lost,
+        _ => CapabilityChange::Unchanged,
+    }
 }
 
 fn wl_output_version(version: u32) -> anyhow::Result<u32> {
@@ -1148,6 +1239,14 @@ impl WaylandConnection {
             .as_ref()
             .map(|primary_selection_manager| primary_selection_manager.get_device(&seat, &qh, ()));
 
+        // The text input follows the seat, not its keyboard: destroying it
+        // makes KWin drop the input method's context, and with it the keys
+        // fcitx5 has not forwarded yet.
+        let text_input = globals
+            .text_input_manager
+            .as_ref()
+            .map(|text_input_manager| text_input_manager.get_text_input(&seat, &qh, ()));
+
         let cursor = Cursor::new(&conn, &globals, 24);
 
         let state = Rc::new(RefCell::new(WaylandClientState {
@@ -1157,6 +1256,7 @@ impl WaylandConnection {
             gpu_context,
             compositor_gpu,
             wl_seat: seat,
+            seat_capabilities: wl_seat::Capability::empty(),
             wl_pointer: None,
             wl_keyboard: None,
             pinch_gesture: None,
@@ -1164,7 +1264,7 @@ impl WaylandConnection {
             cursor_shape_device: None,
             data_device,
             primary_selection,
-            text_input: None,
+            text_input,
             pre_edit_text: None,
             ime_pre_edit: None,
             composing: false,
@@ -1700,14 +1800,25 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                         log::error!("ignoring wl_seat below the required version");
                         return;
                     };
-                    if let Some(wl_pointer) = state.wl_pointer.take() {
-                        wl_pointer.release();
-                    }
-                    if let Some(wl_keyboard) = state.wl_keyboard.take() {
-                        wl_keyboard.release();
-                    }
+                    state.remove_keyboard();
+                    let left = state.remove_pointer();
+                    // So that the new seat's capabilities event makes both
+                    // the keyboard and the pointer.
+                    state.seat_capabilities = wl_seat::Capability::empty();
+                    state.destroy_text_input();
                     state.wl_seat.release();
-                    state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    let seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    state.text_input = state
+                        .globals
+                        .text_input_manager
+                        .as_ref()
+                        .map(|text_input_manager| text_input_manager.get_text_input(&seat, qh, ()));
+                    state.wl_seat = seat;
+                    drop(state);
+                    if let Some((window, input)) = left {
+                        window.handle_input(input);
+                        window.set_hovered(false);
+                    }
                 }
                 "wl_output" => {
                     let Ok(version) = wl_output_version(version) else {
@@ -2073,54 +2184,27 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
         {
             let client = state.get_client();
             let mut state = client.borrow_mut();
-            if capabilities.contains(wl_seat::Capability::Keyboard) {
-                let keyboard = seat.get_keyboard(qh, ());
-
-                if let Some(text_input) = state.text_input.take() {
-                    text_input.destroy();
-                    state.ime_pre_edit = None;
-                    state.composing = false;
-                }
-
-                state.text_input = state
-                    .globals
-                    .text_input_manager
-                    .as_ref()
-                    .map(|text_input_manager| text_input_manager.get_text_input(seat, qh, ()));
-
-                if let Some(wl_keyboard) = state.wl_keyboard.take() {
-                    wl_keyboard.release();
-                    // The events still on their way to the released keyboard
-                    // are dropped, the held key's release among them.
-                    state.repeat.stop();
-                }
-
-                state.wl_keyboard = Some(keyboard);
+            // KWin sends this whenever any capability changes (each nkctl run
+            // adds a pointer), and a device made again drops the events still
+            // on their way to the one it replaces.
+            let old = std::mem::replace(&mut state.seat_capabilities, capabilities);
+            match capability_change(old, capabilities, wl_seat::Capability::Keyboard) {
+                CapabilityChange::Gained => state.add_keyboard(seat, qh),
+                CapabilityChange::Lost => state.remove_keyboard(),
+                CapabilityChange::Unchanged => {}
             }
-            if capabilities.contains(wl_seat::Capability::Pointer) {
-                let pointer = seat.get_pointer(qh, ());
-
-                if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
-                    cursor_shape_device.destroy();
+            let left = match capability_change(old, capabilities, wl_seat::Capability::Pointer) {
+                CapabilityChange::Gained => {
+                    state.add_pointer(seat, qh);
+                    None
                 }
-
-                state.cursor_shape_device = state
-                    .globals
-                    .cursor_shape_manager
-                    .as_ref()
-                    .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
-
-                state.pinch_gesture = state.globals.gesture_manager.as_ref().map(
-                    |gesture_manager: &zwp_pointer_gestures_v1::ZwpPointerGesturesV1| {
-                        gesture_manager.get_pinch_gesture(&pointer, qh, ())
-                    },
-                );
-
-                if let Some(wl_pointer) = &state.wl_pointer {
-                    wl_pointer.release();
-                }
-
-                state.wl_pointer = Some(pointer);
+                CapabilityChange::Lost => state.remove_pointer(),
+                CapabilityChange::Unchanged => None,
+            };
+            drop(state);
+            if let Some((window, input)) = left {
+                window.handle_input(input);
+                window.set_hovered(false);
             }
         }
     }
@@ -2513,17 +2597,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
-                if let Some(focused_window) = state.mouse_focused_window.clone() {
-                    let input = PlatformInput::MouseExited(MouseExitEvent {
-                        position: state.mouse_location.unwrap(),
-                        pressed_button: state.button_pressed,
-                        modifiers: state.modifiers,
-                    });
-                    state.mouse_focused_window = None;
-                    state.mouse_location = None;
-                    state.button_pressed = None;
-                    state.cursor_hidden_window = None;
-
+                if let Some((focused_window, input)) = state.pointer_left() {
                     drop(state);
                     focused_window.handle_input(input);
                     focused_window.set_hovered(false);
@@ -3300,6 +3374,52 @@ mod tests {
     #[test]
     fn frame_without_scroll_sends_nothing() {
         assert!(frame_scroll_delta(None, None).is_none());
+    }
+
+    fn changes(sequence: &[u32], capability: wl_seat::Capability) -> Vec<CapabilityChange> {
+        let mut old = wl_seat::Capability::empty();
+        sequence
+            .iter()
+            .map(|&bits| {
+                let new = wl_seat::Capability::from_bits_truncate(bits);
+                let change = capability_change(old, new, capability);
+                old = new;
+                change
+            })
+            .collect()
+    }
+
+    // What KWin sends while nkctl connects (3, 7) and exits (6, 2), twice.
+    const NKCTL_TWICE: [u32; 9] = [2, 3, 7, 6, 2, 3, 7, 6, 2];
+
+    #[test]
+    fn the_keyboard_stays_while_nkctl_comes_and_goes() {
+        let mut expected = vec![CapabilityChange::Unchanged; NKCTL_TWICE.len()];
+        expected[0] = CapabilityChange::Gained;
+        assert_eq!(
+            changes(&NKCTL_TWICE, wl_seat::Capability::Keyboard),
+            expected
+        );
+    }
+
+    #[test]
+    fn the_pointer_follows_its_capability() {
+        use CapabilityChange::*;
+        assert_eq!(
+            changes(&NKCTL_TWICE, wl_seat::Capability::Pointer),
+            [
+                Unchanged, Gained, Unchanged, Lost, Unchanged, Gained, Unchanged, Lost, Unchanged
+            ]
+        );
+    }
+
+    #[test]
+    fn losing_and_regaining_the_keyboard() {
+        use CapabilityChange::*;
+        assert_eq!(
+            changes(&[3, 1, 3], wl_seat::Capability::Keyboard),
+            [Gained, Lost, Gained]
+        );
     }
 
     fn key_repeat(characters_per_second: u32) -> KeyRepeat {
