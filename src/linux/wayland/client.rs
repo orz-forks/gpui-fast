@@ -1,5 +1,6 @@
 // Modified by Longbridge for gpui-fast.
 // Modified for parasol: pointer frames without axis_source scroll too (PAR-14).
+// Modified for parasol: key repeat waits for the compositor (PAR-31).
 use std::{
     cell::{RefCell, RefMut},
     hash::Hash,
@@ -37,8 +38,8 @@ use wayland_client::protocol::{
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_buffer, wl_compositor, wl_display, wl_keyboard, wl_pointer, wl_registry, wl_seat,
+        wl_shm, wl_shm_pool, wl_surface,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -362,6 +363,7 @@ pub struct Output {
 pub(crate) struct WaylandClientState {
     serial_tracker: SerialTracker,
     globals: Globals,
+    wl_display: wl_display::WlDisplay,
     pub gpu_context: GpuContext,
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
@@ -550,6 +552,89 @@ pub(crate) struct KeyRepeat {
     delay: Duration,
     current_id: u64,
     current_keycode: Option<xkb::Keycode>,
+    /// The press being repeated, as its repeats send it.
+    held: Option<KeyDownEvent>,
+}
+
+impl KeyRepeat {
+    /// Starts repeating a new press. Returns its id and how long until the
+    /// first repeat, or `None` when keys do not repeat.
+    fn press(&mut self, keycode: xkb::Keycode, event: KeyDownEvent) -> Option<(u64, Duration)> {
+        self.current_id += 1;
+        self.current_keycode = Some(keycode);
+        self.held = Some(KeyDownEvent {
+            is_held: true,
+            ..event
+        });
+        (self.characters_per_second > 0).then_some((self.current_id, self.delay))
+    }
+
+    fn release(&mut self, keycode: xkb::Keycode) {
+        if self.current_keycode == Some(keycode) {
+            self.current_keycode = None;
+            self.held = None;
+        }
+    }
+
+    fn stop(&mut self) {
+        self.current_id += 1;
+        self.current_keycode = None;
+        self.held = None;
+    }
+
+    fn is_repeating(&self, id: u64) -> bool {
+        id == self.current_id && self.current_keycode.is_some()
+    }
+
+    /// The repeat of press `id` that was due at `due`, now that the compositor
+    /// has answered, and when the one after it is due.
+    fn confirm(&self, id: u64, due: Instant, now: Instant) -> Option<(KeyDownEvent, Instant)> {
+        if !self.is_repeating(id) || self.characters_per_second == 0 {
+            return None;
+        }
+        let event = self.held.clone()?;
+        let interval = Duration::from_secs(1) / self.characters_per_second;
+        // No catching up: the repeats missed while the sync was unanswered
+        // would otherwise all go out at once.
+        let next = due + interval;
+        let next = if next > now { next } else { now + interval };
+        Some((event, next))
+    }
+}
+
+/// User data of the `wl_display.sync` sent before a repeat of press `id`.
+pub(crate) struct KeyRepeatSync {
+    id: u64,
+    due: Instant,
+}
+
+/// Repeats press `id` at `due`, once the compositor has answered a sync sent
+/// then.
+fn schedule_key_repeat(
+    this: &WaylandClientStatePtr,
+    state: &mut WaylandClientState,
+    id: u64,
+    due: Instant,
+) {
+    let this = this.clone();
+    state
+        .loop_handle
+        .insert_source(Timer::from_deadline(due), move |_, _, _| {
+            let Some(client) = this.0.upgrade() else {
+                return TimeoutAction::Drop;
+            };
+            let state = client.borrow();
+            if state.repeat.is_repeating(id) && state.keyboard_focused_window.is_some() {
+                // The compositor may still owe us this key's release. It
+                // answers the sync only after the events it sent before, so
+                // the repeat waits for the answer.
+                state
+                    .wl_display
+                    .sync(&state.globals.qh, KeyRepeatSync { id, due });
+            }
+            TimeoutAction::Drop
+        })
+        .unwrap();
 }
 
 pub(crate) enum PendingActivation {
@@ -1068,6 +1153,7 @@ impl WaylandConnection {
         let state = Rc::new(RefCell::new(WaylandClientState {
             serial_tracker: SerialTracker::new(),
             globals,
+            wl_display: conn.display(),
             gpu_context,
             compositor_gpu,
             wl_seat: seat,
@@ -1112,6 +1198,7 @@ impl WaylandConnection {
                 delay: Duration::from_millis(500),
                 current_id: 0,
                 current_keycode: None,
+                held: None,
             },
             modifiers: Modifiers {
                 shift: false,
@@ -1705,6 +1792,32 @@ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
     }
 }
 
+impl Dispatch<WlCallback, KeyRepeatSync> for WaylandClientStatePtr {
+    fn event(
+        this: &mut WaylandClientStatePtr,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        sync: &KeyRepeatSync,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let wl_callback::Event::Done { .. } = event else {
+            return;
+        };
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let Some((input, next)) = state.repeat.confirm(sync.id, sync.due, Instant::now()) else {
+            return;
+        };
+        let Some(focused_window) = state.keyboard_focused_window.clone() else {
+            return;
+        };
+        schedule_key_repeat(this, &mut state, sync.id, next);
+        drop(state);
+        focused_window.handle_input(PlatformInput::KeyDown(input));
+    }
+}
+
 pub(crate) fn get_window(
     state: &mut RefMut<WaylandClientState>,
     surface_id: &ObjectId,
@@ -1975,8 +2088,11 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .as_ref()
                     .map(|text_input_manager| text_input_manager.get_text_input(seat, qh, ()));
 
-                if let Some(wl_keyboard) = &state.wl_keyboard {
+                if let Some(wl_keyboard) = state.wl_keyboard.take() {
                     wl_keyboard.release();
+                    // The events still on their way to the released keyboard
+                    // are dropped, the held key's release among them.
+                    state.repeat.stop();
                 }
 
                 state.wl_keyboard = Some(keyboard);
@@ -2075,7 +2191,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.keyboard_focused_window = None;
                 state.enter_token.take();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
-                state.repeat.current_id += 1;
+                state.repeat.stop();
                 state.restore_cursor_after_hide();
 
                 if let Some(window) = keyboard_focused_window {
@@ -2190,63 +2306,25 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             }
                             state.compose_state = Some(compose);
                         }
-                        let input = PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke: keystroke.clone(),
+                        let input = KeyDownEvent {
+                            keystroke,
                             is_held: false,
                             prefer_character_input: false,
-                        });
+                        };
 
-                        state.repeat.current_id += 1;
-                        state.repeat.current_keycode = Some(keycode);
-
-                        let rate = state.repeat.characters_per_second;
-                        let repeat_interval = Duration::from_secs(1) / rate.max(1);
-                        let id = state.repeat.current_id;
-                        state
-                            .loop_handle
-                            .insert_source(Timer::from_duration(state.repeat.delay), {
-                                let input = PlatformInput::KeyDown(KeyDownEvent {
-                                    keystroke,
-                                    is_held: true,
-                                    prefer_character_input: false,
-                                });
-                                let this = this.clone();
-                                move |event_timestamp, _metadata, _| {
-                                    let Some(client) = this.0.upgrade() else {
-                                        return TimeoutAction::Drop;
-                                    };
-                                    let state = client.borrow();
-                                    let is_repeating = id == state.repeat.current_id
-                                        && state.repeat.current_keycode.is_some()
-                                        && state.keyboard_focused_window.is_some();
-
-                                    if !is_repeating || rate == 0 {
-                                        return TimeoutAction::Drop;
-                                    }
-
-                                    let focused_window =
-                                        state.keyboard_focused_window.as_ref().unwrap().clone();
-
-                                    drop(state);
-                                    focused_window.handle_input(input.clone());
-
-                                    // If the new scheduled time is in the past the event will repeat as soon as possible
-                                    TimeoutAction::ToInstant(event_timestamp + repeat_interval)
-                                }
-                            })
-                            .unwrap();
+                        if let Some((id, delay)) = state.repeat.press(keycode, input.clone()) {
+                            schedule_key_repeat(this, &mut state, id, Instant::now() + delay);
+                        }
 
                         drop(state);
-                        focused_window.handle_input(input);
+                        focused_window.handle_input(PlatformInput::KeyDown(input));
                     }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
                             keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
                         });
 
-                        if state.repeat.current_keycode == Some(keycode) {
-                            state.repeat.current_keycode = None;
-                        }
+                        state.repeat.release(keycode);
 
                         drop(state);
                         focused_window.handle_input(input);
@@ -3222,6 +3300,124 @@ mod tests {
     #[test]
     fn frame_without_scroll_sends_nothing() {
         assert!(frame_scroll_delta(None, None).is_none());
+    }
+
+    fn key_repeat(characters_per_second: u32) -> KeyRepeat {
+        KeyRepeat {
+            characters_per_second,
+            delay: Duration::from_millis(600),
+            current_id: 0,
+            current_keycode: None,
+            held: None,
+        }
+    }
+
+    fn key_t() -> xkb::Keycode {
+        xkb::Keycode::from(28u32)
+    }
+
+    fn key_a() -> xkb::Keycode {
+        xkb::Keycode::from(38u32)
+    }
+
+    fn key_down(key: &str) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke {
+                key: key.into(),
+                key_char: Some(key.into()),
+                ..Keystroke::default()
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }
+    }
+
+    #[test]
+    fn a_release_before_the_answer_ends_the_repeat() {
+        let t0 = Instant::now();
+        let mut repeat = key_repeat(25);
+        let (id, delay) = repeat.press(key_t(), key_down("t")).expect("repeats");
+        assert_eq!(delay, Duration::from_millis(600));
+        assert!(repeat.is_repeating(id));
+        repeat.release(key_t());
+        assert!(!repeat.is_repeating(id));
+        assert!(repeat.confirm(id, t0, t0).is_none());
+    }
+
+    #[test]
+    fn releasing_another_key_keeps_the_repeat() {
+        let t0 = Instant::now();
+        let mut repeat = key_repeat(25);
+        let (id, _) = repeat.press(key_t(), key_down("t")).expect("repeats");
+        repeat.release(key_a());
+        assert!(repeat.confirm(id, t0, t0).is_some());
+    }
+
+    #[test]
+    fn a_new_press_ends_the_old_repeat() {
+        let t0 = Instant::now();
+        let mut repeat = key_repeat(25);
+        let (first, _) = repeat.press(key_t(), key_down("t")).expect("repeats");
+        let (second, _) = repeat.press(key_a(), key_down("a")).expect("repeats");
+        assert!(repeat.confirm(first, t0, t0).is_none());
+        let (event, _) = repeat.confirm(second, t0, t0).expect("repeats");
+        assert_eq!(event.keystroke.key, "a");
+    }
+
+    #[test]
+    fn stopping_ends_the_repeat() {
+        let mut repeat = key_repeat(25);
+        let (id, _) = repeat.press(key_t(), key_down("t")).expect("repeats");
+        repeat.stop();
+        assert!(!repeat.is_repeating(id));
+    }
+
+    #[test]
+    fn the_repeated_event_is_held() {
+        let t0 = Instant::now();
+        let mut repeat = key_repeat(25);
+        let pressed = key_down("t");
+        let (id, _) = repeat.press(key_t(), pressed.clone()).expect("repeats");
+        let (event, _) = repeat.confirm(id, t0, t0).expect("repeats");
+        assert!(event.is_held);
+        assert_eq!(event.keystroke, pressed.keystroke);
+    }
+
+    #[test]
+    fn repeats_keep_their_pace() {
+        let t0 = Instant::now();
+        let mut repeat = key_repeat(25);
+        let (id, _) = repeat.press(key_t(), key_down("t")).expect("repeats");
+        let (_, next) = repeat
+            .confirm(id, t0, t0 + Duration::from_millis(1))
+            .expect("repeats");
+        assert_eq!(next, t0 + Duration::from_millis(40));
+    }
+
+    #[test]
+    fn late_answers_do_not_catch_up() {
+        let t0 = Instant::now();
+        let mut repeat = key_repeat(25);
+        let (id, _) = repeat.press(key_t(), key_down("t")).expect("repeats");
+        let (_, next) = repeat
+            .confirm(id, t0, t0 + Duration::from_millis(300))
+            .expect("repeats");
+        assert_eq!(next, t0 + Duration::from_millis(340));
+    }
+
+    #[test]
+    fn no_repeat_at_rate_zero() {
+        let mut repeat = key_repeat(0);
+        assert!(repeat.press(key_t(), key_down("t")).is_none());
+    }
+
+    #[test]
+    fn turning_repeat_off_stops_it() {
+        let t0 = Instant::now();
+        let mut repeat = key_repeat(25);
+        let (id, _) = repeat.press(key_t(), key_down("t")).expect("repeats");
+        repeat.characters_per_second = 0;
+        assert!(repeat.confirm(id, t0, t0).is_none());
     }
 
     #[derive(Clone)]
