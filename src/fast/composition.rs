@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: drags leaving over a native surface are dispatched as elsewhere (PAR-4).
 //! Window composition: native views between GPUI's content and its overlays.
 //!
 //! Ported from zed-industries/zed#62379. A window paints one scene, as
@@ -1667,7 +1668,12 @@ fn native_mouse(window: &Window, event: &dyn Any) -> bool {
 }
 
 pub(crate) fn bubble_mouse(window: &Window, event: &dyn Any, cx: &crate::App) -> bool {
-    cx.propagate_event && (cx.has_active_drag() || !native_mouse(window, event))
+    // A native surface's producer never gets a drag's events, and the drag is no longer active
+    // when its `Exited` and `Ended` are dispatched.
+    cx.propagate_event
+        && (cx.has_active_drag()
+            || event.is::<crate::FileDropEvent>()
+            || !native_mouse(window, event))
 }
 
 pub(crate) fn event_target(window: &Window, event: &PlatformInput) -> Option<CompositionSurfaceId> {
