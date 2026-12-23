@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: a blocked window learns that a drag ended, drags have a picture (PAR-4).
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
@@ -38,7 +39,7 @@ use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{Globals, Output, PendingActivation, WaylandClientStatePtr, get_window};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
-    FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
+    FileDropEvent, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
     PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
@@ -1636,9 +1637,16 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
-        if self.is_blocked() {
-            return;
-        }
+        // A dialog can come up during a drag. The window it blocks takes no drop, but what the
+        // drag left in it still has to be cleaned up.
+        let input = match input {
+            _ if !self.is_blocked() => input,
+            PlatformInput::FileDrop(FileDropEvent::Submit { .. } | FileDropEvent::Exited) => {
+                PlatformInput::FileDrop(FileDropEvent::Exited)
+            }
+            PlatformInput::FileDrop(FileDropEvent::Ended { .. }) => input,
+            _ => return,
+        };
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());

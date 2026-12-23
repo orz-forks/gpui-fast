@@ -644,7 +644,8 @@ pub(crate) enum DataSourceKind {
 pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
-    window: WaylandWindowStatePtr,
+    /// The window it started in, until that closes.
+    window: Option<WaylandWindowStatePtr>,
     progress: ExternalDragProgress,
 }
 
@@ -933,7 +934,7 @@ impl WaylandClientStatePtr {
         state.external_drag = Some(ExternalDrag {
             source,
             bytes,
-            window,
+            window: Some(window),
             progress: ExternalDragProgress {
                 dragged_value_payload: matches!(payload, ExternalDragPayload::DraggedValue { .. }),
                 ..Default::default()
@@ -1053,6 +1054,27 @@ impl WaylandClientStatePtr {
             && !window.ptr_eq(&closed_window)
         {
             state.cursor_hidden_window = Some(window);
+        }
+        let closed = |window: &Option<WaylandWindowStatePtr>| {
+            window
+                .as_ref()
+                .is_some_and(|window| window.ptr_eq(&closed_window))
+        };
+        if closed(&state.drag.window) {
+            state.drag.release();
+        }
+        if let Some(mut external_drag) = state.external_drag.take() {
+            if !closed(&external_drag.window) {
+                state.external_drag = Some(external_drag);
+            } else if external_drag.progress.dragged_value_payload {
+                // The value went with the window. Without its source the compositor ends the
+                // drag, and tells the window it is over.
+                external_drag.source.destroy();
+            } else {
+                // The files are still there for the target to take.
+                external_drag.window = None;
+                state.external_drag = Some(external_drag);
+            }
         }
     }
 }
@@ -3460,7 +3482,11 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 data_source.destroy();
             }
             (DataSourceKind::Drag, wl_data_source::Event::Send { fd, .. }) => {
-                let Some(external_drag) = state.external_drag.as_ref() else {
+                let Some(external_drag) = state
+                    .external_drag
+                    .as_ref()
+                    .filter(|drag| drag.source == *data_source)
+                else {
                     return;
                 };
                 let bytes = external_drag.bytes.clone();
@@ -3475,7 +3501,11 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 ) {
                     data_source.destroy();
                 }
-                let Some(mut external_drag) = state.external_drag.take() else {
+                // A new drag can start before the compositor is done with the last one's source.
+                let Some(mut external_drag) = state
+                    .external_drag
+                    .take_if(|drag| drag.source == *data_source)
+                else {
                     return;
                 };
                 let (input, result) = state
@@ -3489,9 +3519,14 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 if let Some((drag_window, input)) = input {
                     drag_window.handle_input(input);
                 }
-                external_drag
-                    .window
-                    .handle_input(PlatformInput::FileDrop(FileDropEvent::Ended { result }));
+                // The drop may have closed the window the drag started in.
+                let window = external_drag.window.filter(|window| {
+                    let state = client.borrow();
+                    state.windows.values().any(|open| open.ptr_eq(window))
+                });
+                if let Some(window) = window {
+                    window.handle_input(PlatformInput::FileDrop(FileDropEvent::Ended { result }));
+                }
             }
             _ => {}
         }
