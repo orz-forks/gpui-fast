@@ -11722,6 +11722,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn stopping_a_suspended_dragged_value_forgets_it(cx: &mut TestAppContext) {
+        let drag = start_external_drag_in_window(cx, true);
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            assert!(!cx.has_active_drag());
+            assert!(cx.stop_active_drag(window));
+            assert!(!cx.stop_active_drag(window));
+
+            let paths = ExternalPaths(SmallVec::from_iter([PathBuf::from("/file")]));
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: paths.clone(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert_eq!(
+                cx.active_drag
+                    .as_ref()
+                    .and_then(|drag| drag.value.downcast_ref::<ExternalPaths>()),
+                Some(&paths)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
     fn test_external_file_drop_after_key_down(cx: &mut TestAppContext) {
         struct FileDropView(Rc<RefCell<Vec<PathBuf>>>);
 

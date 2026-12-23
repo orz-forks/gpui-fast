@@ -3289,10 +3289,18 @@ impl App {
     }
 
     /// Stops active drag and clears any related effects.
+    ///
+    /// A [`ExternalDragPayload::DraggedValue`] drag the platform has over none of the windows is
+    /// stopped too, so that a drag whose end the platform never reported isn't restored by the
+    /// next one that enters a window.
     pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
-        if self.active_drag.is_some() {
+        let suspended = self.platform_owned_drag.as_ref().is_some_and(|drag| {
+            drag.dragged_value_payload
+                && matches!(&drag.state, PlatformOwnedDragState::Suspended(_))
+        });
+        if self.active_drag.is_some() || suspended {
             self.active_drag = None;
-            if self.has_restored_platform_drag() {
+            if suspended || self.has_restored_platform_drag() {
                 self.platform_owned_drag = None;
             }
             window.refresh();
