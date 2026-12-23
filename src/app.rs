@@ -3314,7 +3314,7 @@ impl App {
             source_window,
             dragged_value_payload: match payload {
                 ExternalDragPayload::Files(_) => false,
-                ExternalDragPayload::DraggedValue => true,
+                ExternalDragPayload::DraggedValue { .. } => true,
             },
             state: PlatformOwnedDragState::Suspended(drag),
         });

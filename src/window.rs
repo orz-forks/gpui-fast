@@ -10684,6 +10684,72 @@ mod tests {
         }
     }
 
+    struct ImageDragView(crate::DragImage);
+
+    impl Render for ImageDragView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let image = self.0.clone();
+            div()
+                .id("image-drag")
+                .size_full()
+                .on_drag(PathBuf::from("/picture.png"), |_, _, _, cx| {
+                    cx.new(|_| Empty)
+                })
+                .external_drag_payload(move |path: &PathBuf, _, _| {
+                    Some(ExternalDragPayload::Files(
+                        FileDragPaths::new([(path.clone(), false)]).with_image(image.clone()),
+                    ))
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn file_drag_hands_the_platform_its_image(cx: &mut TestAppContext) {
+        let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 0, 255]));
+        let image = crate::DragImage::new(
+            std::sync::Arc::new(crate::RenderImage::new([image::Frame::new(pixels)])),
+            size(px(40.), px(30.)),
+        )
+        .offset(point(px(8.), px(8.)));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let image = image.clone();
+                move |_, _| ImageDragView(image)
+            })
+            .into();
+        cx.test_window(window).set_start_external_drag_result(true);
+
+        let update_result = cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            for event in [
+                MouseDownEvent {
+                    position: point(px(10.), px(10.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                MouseMoveEvent {
+                    position: point(px(20.), px(20.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                MouseMoveEvent {
+                    position: point(px(-1.), px(20.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+            ] {
+                window.dispatch_event(event, cx);
+            }
+        });
+        assert!(update_result.is_ok(), "failed to drag: {update_result:?}");
+        assert_eq!(cx.test_window(window).external_drag_image(), Some(image));
+    }
+
     #[gpui::test]
     fn file_drag_hands_the_platform_absolute_paths(cx: &mut TestAppContext) {
         let current_dir = std::env::current_dir().unwrap();
@@ -10999,7 +11065,7 @@ mod tests {
                 .size_full()
                 .on_drag(self.label.clone(), |_, _, _, cx| cx.new(|_| Empty))
                 .external_drag_payload(|_: &SharedString, _, _| {
-                    Some(ExternalDragPayload::DraggedValue)
+                    Some(ExternalDragPayload::DraggedValue { image: None })
                 })
                 .on_drop({
                     let observed_drops = self.observed_drops.clone();
@@ -11154,7 +11220,7 @@ mod tests {
                     move |_, _, _, cx| cx.new(|_| DragPreview(preview_windows.clone()))
                 })
                 .external_drag_payload(|_: &SharedString, _, _| {
-                    Some(ExternalDragPayload::DraggedValue)
+                    Some(ExternalDragPayload::DraggedValue { image: None })
                 })
         }
     }
@@ -11411,7 +11477,7 @@ mod tests {
                     cx.new(|_| Empty)
                 })
                 .external_drag_payload(|_: &SharedString, _, _| {
-                    Some(ExternalDragPayload::DraggedValue)
+                    Some(ExternalDragPayload::DraggedValue { image: None })
                 })
                 .child(
                     canvas(
