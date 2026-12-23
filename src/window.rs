@@ -13,17 +13,17 @@ use crate::{
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, ScaledPixels, Scene, Shadow,
-    SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    Edges, Effect, Entity, EntityId, EventEmitter, ExternalDragPayload, FileDropEvent, FontId,
+    Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference,
+    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, ScaledPixels,
+    Scene, Shadow, SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle,
+    Style, SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap,
+    Task, TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
     WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility, point,
@@ -7036,6 +7036,33 @@ impl Window {
         }
     }
 
+    /// Hands the active drag to the platform now, rather than when the pointer leaves the
+    /// window. From then on the platform shows the payload's picture wherever the pointer is,
+    /// and tells the window under it, also one that covers this window.
+    ///
+    /// Returns false when nothing is being dragged or the platform doesn't take the drag, which
+    /// then goes on in this window. `on_drag` runs before its drag is active, so call this
+    /// later, such as from [`Window::defer`].
+    ///
+    /// The drag stays active in this window until the platform's first event: ordinary mouse
+    /// events can still arrive before it, and a release among them drops the drag as usual.
+    pub fn start_external_drag(&mut self, payload: ExternalDragPayload, cx: &mut App) -> bool {
+        if !cx.has_active_drag()
+            || !self.platform_window.can_start_external_drag()
+            || !self.platform_window.start_external_drag(&payload)
+        {
+            return false;
+        }
+        if let Some(drag) = cx.active_drag.as_mut() {
+            drag.external_payload_source = None;
+        }
+        let window = self.handle.window_id();
+        cx.hand_active_drag_to_platform(window, &payload);
+        cx.restore_platform_drag(window);
+        self.refresh();
+        true
+    }
+
     /// Whether recognized touch pans may use the platform's predicted touch
     /// positions ([`TouchEvent::predicted_position`]) to compensate for input
     /// latency. Defaults to true.
@@ -11529,6 +11556,169 @@ mod tests {
                 reason: Some(crate::NotDroppedReason::NoTarget),
             }]
         );
+    }
+
+    struct ReorderView {
+        moves: Rc<Cell<usize>>,
+        drops: Rc<RefCell<Vec<SharedString>>>,
+    }
+
+    impl Render for ReorderView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (moves, drops) = (self.moves.clone(), self.drops.clone());
+            div()
+                .id("reorder")
+                .size_full()
+                .on_drag(SharedString::from("source"), |_, _, _, cx| {
+                    cx.new(|_| Empty)
+                })
+                .on_drag_move(move |_: &DragMoveEvent<SharedString>, _, _| {
+                    moves.set(moves.get() + 1);
+                })
+                .on_drop(move |label: &SharedString, _, _| {
+                    drops.borrow_mut().push(label.clone());
+                })
+        }
+    }
+
+    struct StartedDrag {
+        window: AnyWindowHandle,
+        moves: Rc<Cell<usize>>,
+        drops: Rc<RefCell<Vec<SharedString>>>,
+    }
+
+    /// Presses and drags within a window, then hands the drag to the platform.
+    fn start_external_drag_in_window(cx: &mut TestAppContext, taken: bool) -> StartedDrag {
+        let moves = Rc::new(Cell::new(0));
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let (moves, drops) = (moves.clone(), drops.clone());
+                move |_, _| ReorderView { moves, drops }
+            })
+            .into();
+        cx.set_start_external_drag_result(window, taken);
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                !window.start_external_drag(ExternalDragPayload::DraggedValue { image: None }, cx)
+            );
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: point(px(10.), px(10.)),
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(drag_to(20.), cx);
+            assert!(cx.has_active_drag());
+            assert_eq!(
+                window.start_external_drag(ExternalDragPayload::DraggedValue { image: None }, cx),
+                taken
+            );
+            assert!(cx.has_active_drag());
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        moves.set(0);
+        StartedDrag {
+            window,
+            moves,
+            drops,
+        }
+    }
+
+    fn drag_to(x: f32) -> PlatformInput {
+        MouseMoveEvent {
+            position: point(px(x), px(20.)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Default::default(),
+        }
+        .to_platform_input()
+    }
+
+    fn release_at(x: f32) -> PlatformInput {
+        MouseUpEvent {
+            position: point(px(x), px(20.)),
+            button: MouseButton::Left,
+            modifiers: Default::default(),
+            click_count: 1,
+        }
+        .to_platform_input()
+    }
+
+    #[gpui::test]
+    fn external_drag_starts_inside_the_window(cx: &mut TestAppContext) {
+        let drag = start_external_drag_in_window(cx, true);
+        let destination: AnyWindowHandle = cx
+            .add_window(|_, _| DraggedValueDragView {
+                label: "destination".into(),
+                observed_drops: Rc::default(),
+            })
+            .into();
+        // The first event names a window over the source, which the pointer never left.
+        cx.update_window(destination, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(cx.has_restored_platform_drag_in_other_window(drag.window.window_id()));
+            assert_eq!(
+                cx.active_drag
+                    .as_ref()
+                    .and_then(|drag| drag.value.downcast_ref::<SharedString>()),
+                Some(&SharedString::from("source"))
+            );
+        })
+        .unwrap();
+        assert!(cx.update(|cx| cx.end_platform_drag(drag.window.window_id())));
+        assert!(cx.update(|cx| !cx.has_active_drag()));
+    }
+
+    #[gpui::test]
+    fn mouse_events_before_the_first_platform_event_still_drag(cx: &mut TestAppContext) {
+        let drag = start_external_drag_in_window(cx, true);
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(drag_to(40.), cx);
+            assert_eq!(drag.moves.get(), 1);
+            window.dispatch_event(release_at(40.), cx);
+            assert!(!cx.has_active_drag());
+            assert_eq!(drag.drops.borrow().as_slice(), ["source"]);
+
+            window.dispatch_event(
+                FileDropEvent::Ended {
+                    result: ExternalDragResult::NotDropped { reason: None },
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        assert!(!cx.update(|cx| cx.end_platform_drag(drag.window.window_id())));
+    }
+
+    #[gpui::test]
+    fn drag_the_platform_refuses_goes_on_in_the_window(cx: &mut TestAppContext) {
+        let drag = start_external_drag_in_window(cx, false);
+        assert!(!cx.update(|cx| cx.end_platform_drag(drag.window.window_id())));
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(drag_to(-5.), cx);
+            window.dispatch_event(drag_to(40.), cx);
+            assert_eq!(drag.moves.get(), 2);
+            window.dispatch_event(release_at(40.), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        assert_eq!(drag.drops.borrow().as_slice(), ["source"]);
     }
 
     #[gpui::test]
