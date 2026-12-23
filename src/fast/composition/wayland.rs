@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: drags over a composed surface go to its window (PAR-4).
 //! Window composition on Wayland (zed-industries/zed#62379).
 //!
 //! Every composition surface other than the window's own `wl_surface` is a
@@ -49,6 +50,22 @@ pub(crate) struct InputSurfaces {
     surfaces: HashMap<ObjectId, InputSurface>,
     focused: Option<ObjectId>,
 }
+
+impl InputSurfaces {
+    fn window_position(&self, surface: &ObjectId, position: Point<Pixels>) -> Point<Pixels> {
+        let Some(surface) = self.surfaces.get(surface) else {
+            return position;
+        };
+        surface.native.as_ref().and_then(Weak::upgrade).map_or(
+            position + surface.origin,
+            |native| {
+                let native = native.borrow();
+                position + native.bounds.to_pixels(native.scale.get()).origin
+            },
+        )
+    }
+}
+
 struct InputSurface {
     window: WaylandWindowStatePtr,
     native: Option<Weak<RefCell<WaylandNativeSurfaceState>>>,
@@ -85,23 +102,8 @@ pub(crate) fn unroute_popup(client: &WaylandClientStatePtr, surface_id: &ObjectI
     client.unregister_composition_input_surface(surface_id);
 }
 
-/// Resolves the window receiving pointer input on `surface_id`, including GPUI
-/// composition subsurfaces, which share their window's coordinate space.
-pub(crate) fn get_input_window(
-    state: &mut RefMut<WaylandClientState>,
-    surface_id: &ObjectId,
-) -> Option<WaylandWindowStatePtr> {
-    get_window(state, surface_id).or_else(|| {
-        state
-            .fast_composition_input_surfaces
-            .surfaces
-            .get(surface_id)
-            .filter(|surface| surface.native.is_none())
-            .map(|surface| surface.window.clone())
-    })
-}
-
-/// Pointer events on an owned native slot follow the same dispatcher as overlays.
+/// Resolves the window that receives the pointer's and drags' events on `surface_id`, including
+/// composition subsurfaces, native ones too, and popups.
 pub(crate) fn get_pointer_window(
     state: &mut RefMut<WaylandClientState>,
     surface_id: &ObjectId,
@@ -130,17 +132,22 @@ pub(crate) fn pointer_position(
     if let Some(surface) = surface {
         input.focused = Some(surface.clone());
     }
-    let Some(surface) = input.focused.as_ref().and_then(|id| input.surfaces.get(id)) else {
-        return position;
-    };
-    surface
-        .native
-        .as_ref()
-        .and_then(Weak::upgrade)
-        .map_or(position + surface.origin, |native| {
-            let native = native.borrow();
-            position + native.bounds.to_pixels(native.scale.get()).origin
-        })
+    match &input.focused {
+        Some(surface) => input.window_position(surface, position),
+        None => position,
+    }
+}
+
+/// Where `position` on `surface` is in its window, for a drag. The surface a drag is over
+/// isn't the one `pointer_position` remembers: the pointer left that one when the drag began.
+pub(crate) fn drag_position(
+    state: &WaylandClientState,
+    surface: &ObjectId,
+    position: Point<Pixels>,
+) -> Point<Pixels> {
+    state
+        .fast_composition_input_surfaces
+        .window_position(surface, position)
 }
 
 /// Forgets the input surfaces of a window that closed.

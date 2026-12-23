@@ -437,6 +437,8 @@ pub(crate) struct WaylandClientState {
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
     data_offer: Option<DataOffer>,
     window: Option<Window>,
+    /// The surface of the window the drag is over, which its positions are relative to.
+    surface: Option<ObjectId>,
     position: Point<Pixels>,
     uri_read_generation: u64,
 }
@@ -1411,6 +1413,7 @@ impl WaylandConnection {
             drag: DragState {
                 data_offer: None,
                 window: None,
+                surface: None,
                 position: Point::default(),
                 uri_read_generation: 0,
             },
@@ -3232,12 +3235,19 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
             } => {
                 state.serial_tracker.update(SerialKind::DataDevice, serial);
                 if let Some(data_offer) = data_offer {
-                    let Some(drag_window) = crate::fast::composition::wayland::get_input_window(
+                    let surface_id = surface.id();
+                    let Some(drag_window) = crate::fast::composition::wayland::get_pointer_window(
                         &mut state,
-                        &surface.id(),
+                        &surface_id,
                     ) else {
                         return;
                     };
+                    let position = crate::fast::composition::wayland::drag_position(
+                        &state,
+                        &surface_id,
+                        Point::new(x.into(), y.into()),
+                    );
+                    state.drag.surface = Some(surface_id);
 
                     let is_dragged_value_offer = state.data_offers.iter().any(|offer| {
                         offer.inner.id() == data_offer.id()
@@ -3255,7 +3265,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         let input = state.drag.handle_dragged_value_enter(
                             data_offer,
                             drag_window,
-                            Point::new(x.into(), y.into()),
+                            position,
                             is_own_drag,
                         );
                         drop(state);
@@ -3314,7 +3324,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                     }
                                 })
                                 .collect();
-                            let position = Point::new(x.into(), y.into());
 
                             // Prevent dropping text from other programs.
                             if paths.is_empty() {
@@ -3346,7 +3355,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 let Some(drag_window) = state.drag.window.clone() else {
                     return;
                 };
-                let position = Point::new(x.into(), y.into());
+                let mut position = Point::new(x.into(), y.into());
+                if let Some(surface) = &state.drag.surface {
+                    position =
+                        crate::fast::composition::wayland::drag_position(&state, surface, position);
+                }
                 state.drag.position = position;
 
                 let input = PlatformInput::FileDrop(FileDropEvent::Pending { position });
@@ -3900,6 +3913,7 @@ mod tests {
         DragState {
             data_offer: None,
             window: None,
+            surface: None,
             position: Point::default(),
             uri_read_generation: 0,
         }
