@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: no tooltip when a drag leaves the window from its element (PAR-4).
 //! Div is the central, reusable element that most GPUI trees will be built from.
 //! It functions as a container for other elements, and provides a number of
 //! useful features for laying out and styling its children as well as binding
@@ -3984,6 +3985,11 @@ pub(crate) fn register_tooltip_mouse_handlers(
 ) {
     let current_view = window.current_view();
     let show_delay = show_delay.unwrap_or(DEFAULT_TOOLTIP_SHOW_DELAY);
+    // The last position in a window stays inside the element's bounds when the pointer leaves
+    // the window from there, by itself or with a drag.
+    let check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool> = Rc::new(move |window| {
+        !window.fast_pointer_outside && check_is_hovered_during_prepaint(window)
+    });
 
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
