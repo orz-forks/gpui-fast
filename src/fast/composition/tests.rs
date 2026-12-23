@@ -5,7 +5,7 @@ use gpui::{
     Bounds, ComposedSceneLayer, CompositionSurfaceId, ContentMask, Quad, ScaledPixels, Scene,
     point, size,
 };
-use gpui_wgpu::WgpuHeadlessRenderer;
+use gpui_renderer_wgpu::WgpuHeadlessRenderer;
 
 #[gpui::test]
 fn composition_whole_scene_matches_combined_window_pixels(cx: &mut gpui::TestAppContext) {
@@ -27,10 +27,8 @@ fn composition_whole_scene_matches_combined_window_pixels(cx: &mut gpui::TestApp
         }
     }
     use gpui::AppContext as _;
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| cx.new(|_| View))
-            .unwrap()
-    });
+    let window = cx.update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|_| View)));
+    let window = cx.foreground_executor().block_test(window).unwrap();
     let mut renderer = WgpuHeadlessRenderer::new().expect("composition regression requires WGPU");
     window
         .update(cx, |_, window, cx| {

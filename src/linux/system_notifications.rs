@@ -1,14 +1,15 @@
 //! System notifications over the XDG notifications D-Bus interface, via
 //! `notify-rust`.
 
+use gpui_util::collections::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{
-    ForegroundExecutor, SharedString, SystemNotification, SystemNotificationResponse, Task,
+    BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
+    SystemNotificationResponse, Task,
 };
 
 /// The XDG action key invoked when the user activates the notification body
@@ -35,7 +36,12 @@ impl SystemNotificationState {
         }
     }
 
-    pub(crate) fn show(&self, app_name: Option<&str>, notification: SystemNotification) {
+    pub(crate) fn show(
+        &self,
+        executor: &BackgroundExecutor,
+        app_name: Option<&str>,
+        notification: SystemNotification,
+    ) {
         let mut builder = notify_rust::Notification::new();
         if let Some(app_name) = app_name {
             builder.appname(app_name);
@@ -44,7 +50,7 @@ impl SystemNotificationState {
             .summary(&notification.title)
             .body(&notification.body)
             .action(DEFAULT_ACTION, DEFAULT_ACTION);
-        let mut action_ids = HashMap::new();
+        let mut action_ids = FxHashMap::default();
         for (index, action) in notification.actions.iter().enumerate() {
             let transport_id = format!("gpui-action-{index}");
             builder.action(&transport_id, &action.label);
@@ -56,9 +62,11 @@ impl SystemNotificationState {
         let tag = notification.tag.clone();
         // `show` connects to the session bus and `wait_for_action` blocks
         // until the notification closes, so both run off the UI thread.
-        let spawn_result = std::thread::Builder::new()
-            .name("system-notification".to_string())
-            .spawn(move || match built.show() {
+        executor
+            .dedicated()
+            .name("system-notification")
+            .spawn(move |_| async move {
+                match built.show() {
                 Ok(handle) => handle.wait_for_action(|action| {
                     let action_id = match action {
                         // Sent by `notify-rust` when the notification closes
@@ -80,10 +88,9 @@ impl SystemNotificationState {
                         .ok();
                 }),
                 Err(error) => log::warn!("failed to show system notification: {error}"),
-            });
-        if let Err(error) = spawn_result {
-            log::warn!("failed to spawn system notification thread: {error}");
-        }
+                }
+            })
+            .detach();
     }
 
     pub(crate) fn dismiss(&self, _tag: &str) {
@@ -120,7 +127,7 @@ impl SystemNotificationState {
 
 fn response_action_id(
     transport_id: &str,
-    action_ids: &HashMap<String, SharedString>,
+    action_ids: &FxHashMap<String, SharedString>,
 ) -> Option<Option<SharedString>> {
     if transport_id == DEFAULT_ACTION {
         Some(None)
@@ -135,7 +142,7 @@ mod tests {
 
     #[test]
     fn caller_action_ids_do_not_collide_with_transport_action_ids() {
-        let action_ids = HashMap::from([
+        let action_ids = FxHashMap::from_iter([
             ("gpui-action-0".to_string(), SharedString::from("default")),
             ("gpui-action-1".to_string(), SharedString::from("__closed")),
         ]);

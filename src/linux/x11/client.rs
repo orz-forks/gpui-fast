@@ -5,16 +5,18 @@ use calloop::{
     LoopHandle, RegistrationToken,
     generic::{FdWrapper, Generic},
 };
-use collections::HashMap;
 use core::str;
 use gpui::{Capslock, GraphicalEnvironment};
-use gpui_util::ResultExt as _;
+use gpui_util::{
+    ResultExt as _,
+    collections::{FxHashMap, FxHashSet},
+};
 use http_client::Url;
 use log::Level;
 use smallvec::SmallVec;
 use std::{
     cell::{RefCell, RefMut},
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     ops::Deref,
     path::PathBuf,
     rc::{Rc, Weak},
@@ -66,7 +68,7 @@ use gpui::{
     RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
     WindowVisibility, point, px,
 };
-use gpui_wgpu::{CompositorGpuHint, GpuContext};
+use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
 /// Value for DeviceId parameters which selects all devices.
 pub(crate) const XINPUT_ALL_DEVICES: xinput::DeviceId = 0;
@@ -88,7 +90,7 @@ pub(crate) struct WindowRef {
 }
 
 impl WindowRef {
-    pub fn handle(&self) -> AnyWindowHandle {
+    pub(crate) fn handle(&self) -> AnyWindowHandle {
         self.window.state.borrow().handle
     }
 
@@ -124,7 +126,7 @@ enum RefreshState {
 
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum EventHandlerError {
+enum EventHandlerError {
     XCBConnectionError(ConnectionError),
     XIMClientError(xim::ClientError),
 }
@@ -153,7 +155,7 @@ impl From<xim::ClientError> for EventHandlerError {
 }
 
 #[derive(Debug, Default)]
-pub struct Xdnd {
+pub(crate) struct Xdnd {
     other_window: xproto::Window,
     drag_type: u32,
     retrieved: bool,
@@ -180,7 +182,7 @@ struct ScrollAxisState {
     scroll_value: Option<f32>,
 }
 
-pub struct X11ClientState {
+pub(crate) struct X11ClientState {
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
     pub(crate) loop_handle: LoopHandle<'static, ()>,
@@ -208,27 +210,27 @@ pub struct X11ClientState {
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
-    pub(crate) windows: HashMap<xproto::Window, WindowRef>,
+    pub(crate) windows: FxHashMap<xproto::Window, WindowRef>,
     pub(crate) mouse_focused_window: Option<xproto::Window>,
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
     pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
     pub(crate) xim_handler: Option<XimHandler>,
-    pub modifiers: Modifiers,
-    pub capslock: Capslock,
+    pub(super) modifiers: Modifiers,
+    pub(super) capslock: Capslock,
     // TODO: Can the other updates to `modifiers` be removed so that this is unnecessary?
     // capslock logic was done analog to modifiers
-    pub last_modifiers_changed_event: Modifiers,
-    pub last_capslock_changed_event: Capslock,
+    last_modifiers_changed_event: Modifiers,
+    last_capslock_changed_event: Capslock,
 
     pub(crate) compose_state: Option<xkbc::compose::State>,
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
     pub(crate) cursor_handle: cursor::Handle,
-    pub(crate) cursor_styles: HashMap<xproto::Window, CursorStyle>,
-    pub(crate) cursor_cache: HashMap<CursorStyle, Option<xproto::Cursor>>,
+    pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
+    pub(crate) cursor_cache: FxHashMap<CursorStyle, Option<xproto::Cursor>>,
     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
     pub(crate) cursor_hidden_window: Option<xproto::Window>,
 
@@ -240,17 +242,18 @@ pub struct X11ClientState {
     pub(crate) clipboard: Clipboard,
     pub(crate) clipboard_item: Option<ClipboardItem>,
     pub(crate) xdnd_state: Xdnd,
+    pub(crate) fast_dragged_out: crate::fast::x11_pointer_exit::DraggedOut,
 }
 
 #[derive(Clone)]
-pub struct X11ClientStatePtr(pub Weak<RefCell<X11ClientState>>);
+pub(crate) struct X11ClientStatePtr(pub(super) Weak<RefCell<X11ClientState>>);
 
 impl X11ClientStatePtr {
-    pub fn get_client(&self) -> Option<X11Client> {
+    pub(super) fn get_client(&self) -> Option<X11Client> {
         self.0.upgrade().map(X11Client)
     }
 
-    pub fn drop_window(&self, x_window: u32) {
+    pub(super) fn drop_window(&self, x_window: u32) {
         let Some(client) = self.get_client() else {
             return;
         };
@@ -275,7 +278,7 @@ impl X11ClientStatePtr {
         state.cursor_styles.remove(&x_window);
     }
 
-    pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+    pub(super) fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let Some(client) = self.get_client() else {
             return;
         };
@@ -498,7 +501,7 @@ impl X11Connection {
             None
         };
 
-        let background_executor = common.borrow().background_executor.clone();
+        let background_executor = common.borrow().foreground_executor.background_executor();
         let connection = X11Connection(X11Client(Rc::new_cyclic(|this| {
             RefCell::new(X11ClientState {
                 this: X11ClientStatePtr(this.clone()),
@@ -529,7 +532,7 @@ impl X11Connection {
                 x_root_index,
                 resource_database,
                 atoms,
-                windows: HashMap::default(),
+                windows: FxHashMap::default(),
                 mouse_focused_window: None,
                 keyboard_focused_window: None,
                 xkb: xkb_state,
@@ -543,8 +546,8 @@ impl X11Connection {
                 composing: false,
 
                 cursor_handle,
-                cursor_styles: HashMap::default(),
-                cursor_cache: HashMap::default(),
+                cursor_styles: FxHashMap::default(),
+                cursor_cache: FxHashMap::default(),
                 cursor_hidden_window: None,
                 invisible_cursor_cache: None,
 
@@ -555,6 +558,7 @@ impl X11Connection {
                 clipboard,
                 clipboard_item: None,
                 xdnd_state: Xdnd::default(),
+                fast_dragged_out: crate::fast::x11_pointer_exit::DraggedOut::default(),
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -626,6 +630,10 @@ impl X11Client {
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
                             // noop, X11 manages this for us.
                         }
+                        XDPEvent::TextScaleFactor(_) => {
+                            // noop, the desktop already folds this into `Xft.dpi`, which
+                            // the scale factor comes from.
+                        }
                     }
                 }
             })
@@ -650,13 +658,10 @@ impl X11Client {
         self.0.borrow().graphical_environment.clone()
     }
 
-    pub fn process_x11_events(
-        &self,
-        xcb_connection: &XCBConnection,
-    ) -> Result<(), EventHandlerError> {
+    fn process_x11_events(&self, xcb_connection: &XCBConnection) -> Result<(), EventHandlerError> {
         loop {
             let mut events = Vec::new();
-            let mut windows_to_refresh = HashSet::new();
+            let mut windows_to_refresh = FxHashSet::default();
 
             let mut last_key_release = None;
 
@@ -806,7 +811,7 @@ impl X11Client {
                     window.refresh(RequestFrameOptions {
                         require_presentation: true,
                         force_render: false,
-                        signal_at: None,
+                        signal_at: PlatformFrameSignal::capture(Instant::now),
                         signal_source: FrameRequestSource::NativeCallback,
                     });
                 }
@@ -815,7 +820,7 @@ impl X11Client {
         Ok(())
     }
 
-    pub fn enable_ime(&self) {
+    pub(crate) fn enable_ime(&self) {
         let mut state = self.0.borrow_mut();
         if !state.has_xim() {
             return;
@@ -862,7 +867,7 @@ impl X11Client {
         state.restore_xim(ximc, xim_handler);
     }
 
-    pub fn reset_ime(&self) {
+    pub(crate) fn reset_ime(&self) {
         let mut state = self.0.borrow_mut();
         state.composing = false;
         if let Some(mut ximc) = state.ximc.take() {
@@ -885,6 +890,7 @@ impl X11Client {
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
+        crate::fast::composition::x11::observe_stacking(&self.0.borrow().xcb_connection, &event);
         match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -958,8 +964,10 @@ impl X11Client {
                         || "Failed to query pointer position",
                         state.xcb_connection.query_pointer(event.window),
                     ) {
-                        state.xdnd_state.position =
-                            Point::new(px(pos.win_x as f32), px(pos.win_y as f32));
+                        state.xdnd_state.position = Point::new(
+                            px(pos.win_x as f32 / state.scale_factor),
+                            px(pos.win_y as f32 / state.scale_factor),
+                        );
                     }
                     if !state.xdnd_state.retrieved {
                         check_reply(
@@ -1240,6 +1248,7 @@ impl X11Client {
                     .get_window(event.event)
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
                 let mut state = self.0.borrow_mut();
+                crate::fast::x11_pointer_exit::pressed(&mut state.fast_dragged_out, event.event);
 
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
@@ -1326,6 +1335,7 @@ impl X11Client {
                     .get_window(event.event)
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
                 let mut state = self.0.borrow_mut();
+                crate::fast::x11_pointer_exit::released(&mut state.fast_dragged_out, &event);
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
 
@@ -1427,17 +1437,18 @@ impl X11Client {
                     .or_else(|| crate::fast::composition::x11::pointer_window(event.event))?;
                 window.set_hovered(true);
                 let mut state = self.0.borrow_mut();
+                crate::fast::x11_pointer_exit::entered(&mut state.fast_dragged_out, event.event);
                 state.mouse_focused_window = Some(
                     crate::fast::composition::x11::pointer_window_id(event.event),
                 );
                 state.restore_cursor_after_hide();
             }
-            Event::XinputLeave(event) if event.mode == xinput::NotifyMode::NORMAL => {
+            Event::XinputLeave(event) if crate::fast::x11_pointer_exit::is_exit(self, &event) => {
                 let mut state = self.0.borrow_mut();
 
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
-                state.mouse_focused_window = None;
+                crate::fast::x11_pointer_exit::exited(&mut state.mouse_focused_window, event.event);
                 let pressed_button = pressed_button_from_mask(event.buttons[0]);
                 let position = point(
                     px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
@@ -1709,20 +1720,6 @@ impl X11Client {
         .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
     }
 
-    #[cfg(feature = "screen-capture")]
-    pub(crate) fn is_screen_capture_supported(&self) -> bool {
-        true
-    }
-
-    #[cfg(feature = "screen-capture")]
-    pub(crate) fn screen_capture_sources(
-        &self,
-    ) -> futures::channel::oneshot::Receiver<anyhow::Result<Vec<Rc<dyn gpui::ScreenCaptureSource>>>>
-    {
-        let foreground_executor = self.0.borrow().common.borrow().foreground_executor.clone();
-        gpui::scap_screen_capture::scap_screen_sources(&foreground_executor)
-    }
-
     pub(crate) fn open_window(
         &self,
         handle: AnyWindowHandle,
@@ -1848,7 +1845,7 @@ impl X11Client {
 
     pub(crate) fn open_uri(&self, uri: &str) {
         open_uri_internal(
-            self.with_common(|c| c.background_executor.clone()),
+            self.with_common(|c| c.foreground_executor.background_executor()),
             uri,
             None,
             self.graphical_environment(),
@@ -1857,7 +1854,7 @@ impl X11Client {
 
     pub(crate) fn reveal_path(&self, path: PathBuf) {
         reveal_path_internal(
-            self.with_common(|c| c.background_executor.clone()),
+            self.with_common(|c| c.foreground_executor.background_executor()),
             path,
             None,
             self.graphical_environment(),
@@ -2260,7 +2257,7 @@ impl X11ClientState {
 
 // Adapted from:
 // https://docs.rs/winit/0.29.11/src/winit/platform_impl/linux/x11/monitor.rs.html#103-111
-pub fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
+pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     if mode.dot_clock == 0 || mode.htotal == 0 || mode.vtotal == 0 {
         return Duration::from_millis(16);
     }
@@ -2813,8 +2810,8 @@ fn legacy_get_randr_scale_factor(connection: &XCBConnection, root: u32) -> Optio
         }
     }
 
-    let mut crtc_infos: HashMap<randr::Crtc, randr::GetCrtcInfoReply> = HashMap::default();
-    let mut valid_outputs: HashSet<randr::Output> = HashSet::new();
+    let mut crtc_infos: FxHashMap<randr::Crtc, randr::GetCrtcInfoReply> = FxHashMap::default();
+    let mut valid_outputs: FxHashSet<randr::Output> = FxHashSet::default();
     for (crtc, cookie) in crtc_cookies {
         if let Ok(reply) = cookie.reply()
             && reply.width > 0
@@ -2836,7 +2833,8 @@ fn legacy_get_randr_scale_factor(connection: &XCBConnection, root: u32) -> Optio
             output_cookies.push((output, cookie));
         }
     }
-    let mut output_infos: HashMap<randr::Output, randr::GetOutputInfoReply> = HashMap::default();
+    let mut output_infos: FxHashMap<randr::Output, randr::GetOutputInfoReply> =
+        FxHashMap::default();
     for (output, cookie) in output_cookies {
         if let Ok(reply) = cookie.reply() {
             output_infos.insert(output, reply);
