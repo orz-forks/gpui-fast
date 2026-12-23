@@ -7,9 +7,10 @@ use std::{
     cell::{RefCell, RefMut},
     fs::File,
     hash::Hash,
+    io::Write as _,
     ops::Range,
     os::{
-        fd::{AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
+        fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
@@ -109,7 +110,7 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use gpui::{
-    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
+    AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, DragImage, ExternalDragPayload,
     ExternalDragResult, FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment,
     KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
@@ -647,6 +648,115 @@ pub(crate) struct ExternalDrag {
     /// The window it started in, until that closes.
     window: Option<WaylandWindowStatePtr>,
     progress: ExternalDragProgress,
+    icon: Option<DragIcon>,
+}
+
+/// The picture under the pointer during an outbound drag: a drag-and-drop icon surface showing
+/// a [`DragImage`]. Dropping it takes the picture away.
+struct DragIcon {
+    surface: wl_surface::WlSurface,
+    viewport: Option<wp_viewport::WpViewport>,
+    buffer: wl_buffer::WlBuffer,
+    size: Size<DevicePixels>,
+    /// Where the icon's top-left corner is from the pointer, in surface coordinates.
+    offset: Point<i32>,
+}
+
+impl DragIcon {
+    fn new(globals: &Globals, image: &DragImage, scale_factor: f32) -> Option<Self> {
+        let logical_size = image.size().map(|length| length.round());
+        let image =
+            DragImage::new(image.image().clone(), logical_size).offset(image.offset_from_pointer());
+        let surface_scale = match globals.viewporter {
+            Some(_) => 1,
+            None => scale_factor.ceil().max(1.) as i32,
+        };
+        // With a viewport the picture has the window's own scale. Without one the buffer's
+        // scale is a whole number, which its size has to be a multiple of.
+        let (size, pixels) = image.premultiplied_bgra(match globals.viewporter {
+            Some(_) => scale_factor,
+            None => surface_scale as f32,
+        })?;
+        let file = shm_file(&pixels).context("drag image").log_err()?;
+        let pool = globals
+            .shm
+            .create_pool(file.as_fd(), pixels.len() as i32, &globals.qh, ());
+        // `Argb8888` is little-endian: BGRA in memory, with premultiplied alpha, as `pixels` is.
+        let buffer = pool.create_buffer(
+            0,
+            size.width.0,
+            size.height.0,
+            size.width.0 * 4,
+            wl_shm::Format::Argb8888,
+            &globals.qh,
+            (),
+        );
+        // The buffer keeps the memory; the pool and the file aren't needed once it's made.
+        pool.destroy();
+        let surface = globals.compositor.create_surface(&globals.qh, ());
+        surface.set_buffer_scale(surface_scale);
+        let viewport = globals.viewporter.as_ref().map(|viewporter| {
+            let viewport = viewporter.get_viewport(&surface, &globals.qh, ());
+            let destination = logical_size.map(|length| (length.as_f32() as i32).max(1));
+            viewport.set_destination(destination.width, destination.height);
+            viewport
+        });
+        let offset = image
+            .offset_from_pointer()
+            .map(|length| length.round().as_f32() as i32);
+        Some(Self {
+            surface,
+            viewport,
+            buffer,
+            size,
+            offset,
+        })
+    }
+
+    /// Shows the picture, once the surface is the drag's icon. The icon's top-left corner
+    /// starts at the pointer, and the offset moves it from there. Only this commit may carry
+    /// one: the compositor adds up the offsets of every commit.
+    fn show(&self) {
+        let Point { x, y } = self.offset;
+        if self.surface.version() >= 5 {
+            self.surface.attach(Some(&self.buffer), 0, 0);
+            self.surface.offset(x, y);
+        } else {
+            self.surface.attach(Some(&self.buffer), x, y);
+        }
+        if self.surface.version() >= 4 {
+            self.surface
+                .damage_buffer(0, 0, self.size.width.0, self.size.height.0);
+        } else {
+            self.surface.damage(0, 0, i32::MAX, i32::MAX);
+        }
+        self.surface.commit();
+    }
+}
+
+impl Drop for DragIcon {
+    fn drop(&mut self) {
+        if let Some(viewport) = &self.viewport {
+            viewport.destroy();
+        }
+        self.surface.destroy();
+        self.buffer.destroy();
+    }
+}
+
+/// An anonymous file in memory holding `bytes`, to share with the compositor.
+fn shm_file(bytes: &[u8]) -> anyhow::Result<File> {
+    // SAFETY: The name is a nul-terminated string; the call returns a new descriptor or -1.
+    let fd = unsafe { libc::memfd_create(c"gpui-drag-image".as_ptr(), libc::MFD_CLOEXEC) };
+    anyhow::ensure!(
+        fd >= 0,
+        "memfd_create failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `fd` was just created, and nothing else owns it.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(bytes)?;
+    Ok(file)
 }
 
 /// What the compositor has said of an outbound drag.
@@ -888,10 +998,12 @@ impl WaylandClientStatePtr {
             .activation_context()
     }
 
+    /// `scale_factor` is the window's, for the picture of the drag.
     pub(super) fn start_external_drag(
         &self,
         surface: &wl_surface::WlSurface,
         payload: &ExternalDragPayload,
+        scale_factor: f32,
     ) -> bool {
         let client = self.get_client();
         let mut state = client.borrow_mut();
@@ -907,7 +1019,7 @@ impl WaylandClientStatePtr {
             return false;
         };
 
-        let (mime_type, actions, bytes) = match payload {
+        let (mime_type, actions, bytes, image) = match payload {
             ExternalDragPayload::Files(paths) => {
                 let uri_list = file_uri_list(paths);
                 if uri_list.is_empty() {
@@ -917,11 +1029,15 @@ impl WaylandClientStatePtr {
                     FILE_LIST_MIME_TYPE,
                     DndAction::Copy | DndAction::Move,
                     uri_list.into_bytes(),
+                    paths.image(),
                 )
             }
-            ExternalDragPayload::DraggedValue { .. } => {
-                (DRAGGED_VALUE_MIME_TYPE, DndAction::Move, Vec::new())
-            }
+            ExternalDragPayload::DraggedValue { image } => (
+                DRAGGED_VALUE_MIME_TYPE,
+                DndAction::Move,
+                Vec::new(),
+                image.as_ref(),
+            ),
         };
 
         let serial = state.serial_tracker.get(SerialKind::MousePress);
@@ -929,7 +1045,16 @@ impl WaylandClientStatePtr {
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(mime_type.to_string());
         source.set_actions(actions);
-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        let icon = image.and_then(|image| DragIcon::new(&state.globals, image, scale_factor));
+        data_device.start_drag(
+            Some(&source),
+            surface,
+            icon.as_ref().map(|icon| &icon.surface),
+            serial.as_raw(),
+        );
+        if let Some(icon) = &icon {
+            icon.show();
+        }
 
         state.external_drag = Some(ExternalDrag {
             source,
@@ -939,6 +1064,7 @@ impl WaylandClientStatePtr {
                 dragged_value_payload: matches!(payload, ExternalDragPayload::DraggedValue { .. }),
                 ..Default::default()
             },
+            icon,
         });
         true
     }
@@ -3523,6 +3649,7 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                     state.external_drag = Some(external_drag);
                     return;
                 };
+                drop(external_drag.icon);
                 drop(state);
                 if let Some((drag_window, input)) = input {
                     drag_window.handle_input(input);
@@ -3653,7 +3780,7 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, fs::OpenOptions, io::Write as _};
+    use std::{cell::Cell, fs::OpenOptions};
 
     use super::*;
 
