@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: drags between windows of the application (PAR-4).
 use crate::{
     BackGestureEvent, Bounds, Capslock, Context, Empty, Instant, IntoElement, Keystroke,
     LongPressEvent, Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
@@ -736,6 +737,29 @@ impl ExternalPaths {
 pub enum ExternalDragPayload {
     /// Real on-disk paths, handed to the platform as an outbound file drag.
     Files(FileDragPaths),
+    /// The dragged value alone, handed to the platform as a drag without data.
+    DraggedValue,
+}
+
+/// The result of a platform-owned drag session, reported to the window that started it.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ExternalDragResult {
+    /// The drag was dropped on a drop target.
+    Dropped,
+    /// The drag ended without a drop.
+    NotDropped {
+        /// The reason, on platforms that report it.
+        reason: Option<NotDroppedReason>,
+    },
+}
+
+/// The reason a platform-owned drag session ended without a drop.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum NotDroppedReason {
+    /// The drag was released over something that doesn't take it.
+    NoTarget,
+    /// The drag was cancelled.
+    Cancelled,
 }
 
 /// Paths handed to the platform for a native file drag. Directory metadata is
@@ -805,7 +829,10 @@ pub enum FileDropEvent {
     /// The user has stopped dragging the files over the window.
     Exited,
     /// The platform-owned drag session has ended.
-    Ended,
+    Ended {
+        /// The result of the drag session.
+        result: ExternalDragResult,
+    },
 }
 
 impl Sealed for FileDropEvent {}

@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: drags between windows of the application (PAR-4).
 //! Whether the pointer is in the window, for hit testing.
 //!
 //! `MouseExited` carries the exit position, which lies on the window edge and
@@ -16,7 +17,7 @@ pub(crate) fn note_input(window: &mut Window, event: &PlatformInput) {
         | PlatformInput::KeyUp(_)
         | PlatformInput::ModifiersChanged(_)
         | PlatformInput::MousePressure(_)
-        | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended) => {}
+        | PlatformInput::FileDrop(FileDropEvent::Exited | FileDropEvent::Ended { .. }) => {}
         _ => window.fast_pointer_outside = false,
     }
 }
