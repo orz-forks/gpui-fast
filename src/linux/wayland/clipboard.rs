@@ -1,13 +1,12 @@
 // Modified for parasol: drags of a value within the application (PAR-4).
 // Modified for parasol: images are written to the clipboard (PAR-56).
 use std::{
-    fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
 };
 
 use calloop::{LoopHandle, PostAction};
-use filedescriptor::Pipe;
+use filedescriptor::{FileDescriptor, Pipe};
 use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
@@ -255,18 +254,21 @@ impl Clipboard {
     }
 
     pub(super) fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        // The program that pastes made the pipe, usually a blocking one, and an image is more than
+        // a pipe holds: writing would keep the event loop until that program has read it all.
+        let mut fd = FileDescriptor::new(fd);
+        if let Err(err) = fd.set_non_blocking(true) {
+            log::error!("cannot write to a clipboard pipe without blocking: {err}");
+            return;
+        }
         let mut written = 0;
         self.loop_handle
             .insert_source(
-                calloop::generic::Generic::new(
-                    File::from(fd),
-                    calloop::Interest::WRITE,
-                    calloop::Mode::Level,
-                ),
-                move |_, file, _| {
-                    let file = unsafe { file.get_mut() };
+                calloop::generic::Generic::new(fd, calloop::Interest::WRITE, calloop::Mode::Level),
+                move |_, fd, _| {
+                    let fd = unsafe { fd.get_mut() };
                     loop {
-                        match file.write(&bytes[written..]) {
+                        match fd.write(&bytes[written..]) {
                             Ok(n) if written + n == bytes.len() => {
                                 written += n;
                                 break Ok(PostAction::Remove);
@@ -368,5 +370,13 @@ mod tests {
             received(item, &["image/png", "UTF8_STRING", "image/jpeg"]),
             [&[1, 2, 3][..], b"hello", b""]
         );
+    }
+
+    #[test]
+    fn a_large_image_does_not_wait_for_a_slow_reader() {
+        // Many times what a pipe holds.
+        let bytes: Vec<u8> = (0..4 << 20).map(|i: u32| (i / 7) as u8).collect();
+        let item = ClipboardItem::new_image(&png(bytes.clone()));
+        assert!(received(item, &["image/png"]) == [bytes]);
     }
 }
