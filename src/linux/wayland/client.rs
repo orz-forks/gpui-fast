@@ -98,7 +98,8 @@ use crate::linux::{
     open_uri_internal, read_fd_with_timeout, reveal_path_internal,
     wayland::{
         clipboard::{
-            Clipboard, DRAGGED_VALUE_MIME_TYPE, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES,
+            Clipboard, DRAGGED_VALUE_MIME_TYPE, DataOffer, FILE_LIST_MIME_TYPE, ReceiveData,
+            TEXT_MIME_TYPES,
         },
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
@@ -478,13 +479,17 @@ where
     DataOffer: FileDragDataOffer + Clone,
     Window: Clone,
 {
-    fn handle_leave(&mut self) -> Option<(Window, PlatformInput)> {
+    /// Lets go of the offer, and of the window it was over.
+    fn release(&mut self) -> Option<Window> {
         self.invalidate_uri_read();
-        let window = self.window.clone()?;
-        let data_offer = self.data_offer.clone()?;
-        data_offer.destroy();
-        self.data_offer = None;
-        self.window = None;
+        if let Some(data_offer) = self.data_offer.take() {
+            data_offer.destroy();
+        }
+        self.window.take()
+    }
+
+    fn handle_leave(&mut self) -> Option<(Window, PlatformInput)> {
+        let window = self.release()?;
         Some((window, PlatformInput::FileDrop(FileDropEvent::Exited {})))
     }
 
@@ -493,13 +498,10 @@ where
         &mut self,
         outbound: Option<&mut ExternalDragProgress>,
     ) -> Option<(Window, PlatformInput)> {
-        self.invalidate_uri_read();
-        let window = self.window.clone()?;
-        let data_offer = self.data_offer.clone()?;
-        data_offer.finish();
-        data_offer.destroy();
-        self.data_offer = None;
-        self.window = None;
+        if let Some(data_offer) = &self.data_offer {
+            data_offer.finish();
+        }
+        let window = self.release()?;
         if let Some(outbound) = outbound {
             outbound.dropped_on_own_window = true;
         }
@@ -514,11 +516,7 @@ where
     /// Reports a release over the window that came without `drop`, because the compositor did
     /// not have this client's acceptance yet. `finish` would be a protocol error then.
     fn handle_unaccepted_drop(&mut self) -> Option<(Window, PlatformInput)> {
-        self.invalidate_uri_read();
-        let window = self.window.take()?;
-        if let Some(data_offer) = self.data_offer.take() {
-            data_offer.destroy();
-        }
+        let window = self.release()?;
         Some((
             window,
             PlatformInput::FileDrop(FileDropEvent::Submit {
@@ -583,11 +581,11 @@ where
         position: Point<Pixels>,
         is_own_drag: bool,
     ) -> Option<(Window, PlatformInput)> {
-        let generation = self.begin_uri_read();
         if !is_own_drag {
             data_offer.destroy();
             return None;
         }
+        let generation = self.begin_uri_read();
         self.complete_uri_read(
             generation,
             data_offer,
@@ -618,6 +616,23 @@ where
             PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }),
         ))
     }
+}
+
+/// Keeps `offer` until an event says whether it is the clipboard's or a drag's, beside the
+/// clipboard's present one. Returns the offer it pushes out.
+fn keep_offer<T: ReceiveData>(offers: &mut Vec<DataOffer<T>>, offer: T) -> Option<T> {
+    offers.push(DataOffer::new(offer));
+    (offers.len() > 2).then(|| offers.remove(0).inner)
+}
+
+/// Takes a drag's offer out. There is one for each surface a drag enters, and left there they
+/// would push the clipboard's out.
+fn take_offer<T: ReceiveData + PartialEq>(
+    offers: &mut Vec<DataOffer<T>>,
+    offer: &T,
+) -> Option<DataOffer<T>> {
+    let index = offers.iter().position(|kept| kept.inner == *offer)?;
+    Some(offers.remove(index))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3206,10 +3221,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         match event {
             // Clipboard
             wl_data_device::Event::DataOffer { id: data_offer } => {
-                state.data_offers.push(DataOffer::new(data_offer));
-                if state.data_offers.len() > 2 {
-                    // At most we store a clipboard offer and a drag and drop offer.
-                    state.data_offers.remove(0).inner.destroy();
+                if let Some(oldest) = keep_offer(&mut state.data_offers, data_offer) {
+                    oldest.destroy();
                 }
             }
             wl_data_device::Event::Selection { id: data_offer } => {
@@ -3234,12 +3247,15 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 id: data_offer,
             } => {
                 state.serial_tracker.update(SerialKind::DataDevice, serial);
+                state.drag.release();
                 if let Some(data_offer) = data_offer {
+                    let offer = take_offer(&mut state.data_offers, &data_offer);
                     let surface_id = surface.id();
                     let Some(drag_window) = crate::fast::composition::wayland::get_pointer_window(
                         &mut state,
                         &surface_id,
                     ) else {
+                        data_offer.destroy();
                         return;
                     };
                     let position = crate::fast::composition::wayland::drag_position(
@@ -3249,11 +3265,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     );
                     state.drag.surface = Some(surface_id);
 
-                    let is_dragged_value_offer = state.data_offers.iter().any(|offer| {
-                        offer.inner.id() == data_offer.id()
-                            && offer.has_mime_type(DRAGGED_VALUE_MIME_TYPE)
-                    });
-                    if is_dragged_value_offer {
+                    if offer.is_some_and(|offer| offer.has_mime_type(DRAGGED_VALUE_MIME_TYPE)) {
                         let is_own_drag = state
                             .external_drag
                             .as_ref()
@@ -3309,6 +3321,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                 Ok(list) => list,
                                 Err(err) => {
                                     log::error!("error reading drag and drop pipe: {err:?}");
+                                    data_offer.destroy();
                                     return;
                                 }
                             };
@@ -3969,7 +3982,7 @@ mod tests {
         let generation = drag.begin_uri_read();
         let mut entered_windows = Vec::new();
 
-        record_entered(drag.handle_drop(), &mut entered_windows);
+        record_entered(drag.handle_drop(None), &mut entered_windows);
         assert_ne!(drag.uri_read_generation, generation);
         record_entered(drag.handle_leave(), &mut entered_windows);
         record_entered(
@@ -4008,6 +4021,26 @@ mod tests {
         assert!(!data_offer_b.destroyed.get());
         assert_eq!(drag.data_offer.as_ref().map(|offer| offer.name), Some("B"));
         assert_eq!(drag.window, Some("window B"));
+    }
+
+    impl ReceiveData for &'static str {
+        fn receive_data(&self, _: String, _: BorrowedFd<'_>) {}
+    }
+
+    #[test]
+    fn drags_leave_the_clipboards_offer() {
+        let mut offers = Vec::new();
+        assert_eq!(keep_offer(&mut offers, "clipboard"), None);
+        for drag in ["over A", "over B", "over A again"] {
+            assert_eq!(keep_offer(&mut offers, drag), None);
+            assert!(take_offer(&mut offers, &drag).is_some());
+        }
+        // Another application copies something during the drag.
+        assert_eq!(keep_offer(&mut offers, "new clipboard"), None);
+        assert_eq!(keep_offer(&mut offers, "over B again"), Some("clipboard"));
+        assert!(take_offer(&mut offers, &"over B again").is_some());
+        let left: Vec<_> = offers.iter().map(|offer| offer.inner).collect();
+        assert_eq!(left, ["new clipboard"]);
     }
 
     /// What the compositor sends during an outbound drag.
