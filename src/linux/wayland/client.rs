@@ -3403,9 +3403,17 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
             }
             wl_data_device::Event::Leave => {
                 let input = state.drag.handle_leave();
+                let exit = MouseExitEvent {
+                    position: state.drag.position,
+                    pressed_button: None,
+                    modifiers: state.modifiers,
+                };
                 drop(state);
                 if let Some((drag_window, input)) = input {
                     drag_window.handle_input(input);
+                    // The drag's moves hovered what they passed. The pointer left the window
+                    // when the drag began, so no `wl_pointer.leave` will clear that.
+                    drag_window.handle_input(PlatformInput::MouseExited(exit));
                 }
             }
             wl_data_device::Event::Drop => {
