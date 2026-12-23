@@ -461,11 +461,16 @@ impl<DataOffer, Window> DragState<DataOffer, Window> {
 }
 
 trait FileDragDataOffer {
+    fn refuse(&self, serial: u32);
     fn finish(&self);
     fn destroy(&self);
 }
 
 impl FileDragDataOffer for wl_data_offer::WlDataOffer {
+    fn refuse(&self, serial: u32) {
+        self.accept(serial, None);
+    }
+
     fn finish(&self) {
         wl_data_offer::WlDataOffer::finish(self);
     }
@@ -480,6 +485,23 @@ where
     DataOffer: FileDragDataOffer + Clone,
     Window: Clone,
 {
+    /// Refuses the offer that entered with `serial`, and holds on to it until the drag leaves:
+    /// some compositors (wlroots) cancel the drag when it is destroyed before.
+    fn refuse(&mut self, data_offer: DataOffer, serial: u32) {
+        self.release();
+        data_offer.refuse(serial);
+        self.data_offer = Some(data_offer);
+    }
+
+    /// Refuses an offer that turned out to have no files.
+    fn refuse_uri_read(&mut self, generation: u64, data_offer: DataOffer, serial: u32) {
+        if self.is_uri_read_current(generation) {
+            self.refuse(data_offer, serial);
+        } else {
+            data_offer.destroy();
+        }
+    }
+
     /// Lets go of the offer, and of the window it was over.
     fn release(&mut self) -> Option<Window> {
         self.invalidate_uri_read();
@@ -499,7 +521,8 @@ where
         &mut self,
         outbound: Option<&mut ExternalDragProgress>,
     ) -> Option<(Window, PlatformInput)> {
-        if let Some(data_offer) = &self.data_offer {
+        // An offer no window took was not accepted, and must not be finished.
+        if let (Some(_), Some(data_offer)) = (&self.window, &self.data_offer) {
             data_offer.finish();
         }
         let window = self.release()?;
@@ -580,12 +603,7 @@ where
         data_offer: DataOffer,
         window: Window,
         position: Point<Pixels>,
-        is_own_drag: bool,
     ) -> Option<(Window, PlatformInput)> {
-        if !is_own_drag {
-            data_offer.destroy();
-            return None;
-        }
         let generation = self.begin_uri_read();
         self.complete_uri_read(
             generation,
@@ -634,6 +652,24 @@ fn take_offer<T: ReceiveData + PartialEq>(
 ) -> Option<DataOffer<T>> {
     let index = offers.iter().position(|kept| kept.inner == *offer)?;
     Some(offers.remove(index))
+}
+
+/// Gives `window` the `input` that ends a drag over it, then takes the pointer out of it. The
+/// drag's moves hovered what they passed, and the pointer had left when the drag began, so no
+/// `wl_pointer.leave` clears that. After a drop it enters again where it is.
+fn end_drag_over(
+    state: RefMut<WaylandClientState>,
+    window: WaylandWindowStatePtr,
+    input: PlatformInput,
+) {
+    let exit = MouseExitEvent {
+        position: state.drag.position,
+        pressed_button: None,
+        modifiers: state.modifiers,
+    };
+    drop(state);
+    window.handle_input(input);
+    window.handle_input(PlatformInput::MouseExited(exit));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1011,6 +1047,15 @@ impl WaylandClientStatePtr {
         let Some(window) = get_window(&mut state, &surface.id()) else {
             return false;
         };
+
+        // A compositor may ignore a drag that began after its button was released, and never
+        // report its end (Mutter). A file drag's target may still be reading.
+        if let Some(stale) = state
+            .external_drag
+            .take_if(|drag| drag.progress.dragged_value_payload)
+        {
+            stale.source.destroy();
+        }
 
         let (Some(data_device_manager), Some(data_device)) = (
             state.globals.data_device_manager.as_ref(),
@@ -3403,7 +3448,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         &mut state,
                         &surface_id,
                     ) else {
-                        data_offer.destroy();
+                        state.drag.refuse(data_offer, serial);
                         return;
                     };
                     let position = crate::fast::composition::wayland::drag_position(
@@ -3418,15 +3463,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                             .external_drag
                             .as_ref()
                             .is_some_and(|drag| drag.progress.dragged_value_payload);
-                        if is_own_drag {
-                            data_offer.set_actions(DndAction::Move, DndAction::Move);
-                            data_offer.accept(serial, Some(DRAGGED_VALUE_MIME_TYPE.to_string()));
+                        if !is_own_drag {
+                            state.drag.refuse(data_offer, serial);
+                            return;
                         }
+                        data_offer.set_actions(DndAction::Move, DndAction::Move);
+                        data_offer.accept(serial, Some(DRAGGED_VALUE_MIME_TYPE.to_string()));
                         let input = state.drag.handle_dragged_value_enter(
                             data_offer,
                             drag_window,
                             position,
-                            is_own_drag,
                         );
                         drop(state);
                         if let Some((drag_window, input)) = input {
@@ -3465,14 +3511,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .foreground_executor
                         .clone()
                         .spawn(async move {
-                            let file_list = match read_task.await {
-                                Ok(list) => list,
-                                Err(err) => {
-                                    log::error!("error reading drag and drop pipe: {err:?}");
-                                    data_offer.destroy();
-                                    return;
-                                }
-                            };
+                            let file_list = read_task
+                                .await
+                                .context("reading drag and drop pipe")
+                                .log_err()
+                                .unwrap_or_default();
 
                             let paths: SmallVec<[_; 2]> = file_list
                                 .lines()
@@ -3486,16 +3529,18 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                 })
                                 .collect();
 
-                            // Prevent dropping text from other programs.
-                            if paths.is_empty() {
-                                data_offer.destroy();
-                                return;
-                            }
                             let Some(client) = this.0.upgrade() else {
                                 data_offer.destroy();
                                 return;
                             };
                             let mut state = client.borrow_mut();
+                            // Prevent dropping text from other programs.
+                            if paths.is_empty() {
+                                state
+                                    .drag
+                                    .refuse_uri_read(uri_read_generation, data_offer, serial);
+                                return;
+                            }
                             let input = state.drag.complete_uri_read(
                                 uri_read_generation,
                                 data_offer,
@@ -3528,18 +3573,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 drag_window.handle_input(input);
             }
             wl_data_device::Event::Leave => {
-                let input = state.drag.handle_leave();
-                let exit = MouseExitEvent {
-                    position: state.drag.position,
-                    pressed_button: None,
-                    modifiers: state.modifiers,
-                };
-                drop(state);
-                if let Some((drag_window, input)) = input {
-                    drag_window.handle_input(input);
-                    // The drag's moves hovered what they passed. The pointer left the window
-                    // when the drag began, so no `wl_pointer.leave` will clear that.
-                    drag_window.handle_input(PlatformInput::MouseExited(exit));
+                if let Some((drag_window, input)) = state.drag.handle_leave() {
+                    end_drag_over(state, drag_window, input);
                 }
             }
             wl_data_device::Event::Drop => {
@@ -3550,9 +3585,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .drag
                         .handle_drop(outbound.map(|drag| &mut drag.progress))
                 };
-                drop(state);
                 if let Some((drag_window, input)) = input {
-                    drag_window.handle_input(input);
+                    end_drag_over(state, drag_window, input);
                 }
             }
             _ => {}
@@ -3650,9 +3684,9 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                     return;
                 };
                 drop(external_drag.icon);
-                drop(state);
-                if let Some((drag_window, input)) = input {
-                    drag_window.handle_input(input);
+                match input {
+                    Some((drag_window, input)) => end_drag_over(state, drag_window, input),
+                    None => drop(state),
                 }
                 // The drop may have closed the window the drag started in.
                 let window = external_drag.window.filter(|window| {
@@ -4068,6 +4102,7 @@ mod tests {
     #[derive(Clone)]
     struct FakeDataOffer {
         name: &'static str,
+        refused: Rc<Cell<Option<u32>>>,
         finished: Rc<Cell<bool>>,
         destroyed: Rc<Cell<bool>>,
     }
@@ -4076,6 +4111,7 @@ mod tests {
         fn new(name: &'static str) -> Self {
             Self {
                 name,
+                refused: Rc::new(Cell::new(None)),
                 finished: Rc::new(Cell::new(false)),
                 destroyed: Rc::new(Cell::new(false)),
             }
@@ -4083,6 +4119,10 @@ mod tests {
     }
 
     impl FileDragDataOffer for FakeDataOffer {
+        fn refuse(&self, serial: u32) {
+            self.refused.set(Some(serial));
+        }
+
         fn finish(&self) {
             self.finished.set(true);
         }
@@ -4234,7 +4274,7 @@ mod tests {
             let mut result = None;
             let input = match sent {
                 Sent::Enter(window, offer) => {
-                    drag.handle_dragged_value_enter(offer, window, Point::default(), true)
+                    drag.handle_dragged_value_enter(offer, window, Point::default())
                 }
                 Sent::Leave => drag.handle_leave(),
                 Sent::Drop => drag.handle_drop((!ended).then_some(&mut progress)),
@@ -4409,13 +4449,41 @@ mod tests {
     }
 
     #[test]
-    fn dragged_value_of_another_application_is_refused() {
+    fn refused_offer_is_kept_until_the_drag_leaves_or_drops() {
+        for drops in [false, true] {
+            let mut drag = drag_state();
+            let offer = FakeDataOffer::new("A");
+            drag.refuse(offer.clone(), 7);
+            assert_eq!(offer.refused.get(), Some(7));
+            assert!(!offer.destroyed.get());
+            let input = if drops {
+                drag.handle_drop(None)
+            } else {
+                drag.handle_leave()
+            };
+            assert!(input.is_none());
+            assert!(!offer.finished.get());
+            assert!(offer.destroyed.get());
+        }
+    }
+
+    #[test]
+    fn offer_without_files_is_refused_only_while_the_drag_is_there() {
         let mut drag = drag_state();
         let offer = FakeDataOffer::new("A");
-        let input = drag.handle_dragged_value_enter(offer.clone(), "B", Point::default(), false);
-        assert!(input.is_none());
+        let generation = drag.begin_uri_read();
+        drag.refuse_uri_read(generation, offer.clone(), 7);
+        assert_eq!(offer.refused.get(), Some(7));
+        assert!(!offer.destroyed.get());
+
+        let late = FakeDataOffer::new("B");
+        let generation = drag.begin_uri_read();
+        assert!(drag.handle_leave().is_none());
         assert!(offer.destroyed.get());
-        assert_eq!(drag.window, None);
+        drag.refuse_uri_read(generation, late.clone(), 8);
+        assert_eq!(late.refused.get(), None);
+        assert!(late.destroyed.get());
+        assert!(drag.data_offer.is_none());
     }
 
     #[derive(Default)]
