@@ -960,8 +960,7 @@ struct PlatformOwnedDrag {
 
 enum PlatformOwnedDragState {
     Suspended(AnyDrag),
-    // A drop consumes `active_drag` before the platform ends the dragging session, so this
-    // marker can outlive the active drag and is cleaned up by `FileDropEvent::Ended`.
+    // The value is `App::active_drag` meanwhile.
     RestoredInWindow(WindowId),
 }
 
@@ -976,6 +975,8 @@ pub struct App {
     pub(crate) actions: Rc<ActionRegistry>,
     pub(crate) active_drag: Option<AnyDrag>,
     platform_owned_drag: Option<PlatformOwnedDrag>,
+    /// The window that `active_drag` is over when it is files dragged in.
+    pub(crate) file_drag_window: Option<WindowId>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
     #[cfg(feature = "profiler")]
@@ -1125,6 +1126,7 @@ impl App {
                 pending_updates: 0,
                 active_drag: None,
                 platform_owned_drag: None,
+                file_drag_window: None,
                 background_executor,
                 foreground_executor,
                 #[cfg(feature = "profiler")]
@@ -3300,7 +3302,17 @@ impl App {
         });
         if self.active_drag.is_some() || suspended {
             self.active_drag = None;
-            if suspended || self.has_restored_platform_drag() {
+            if let Some(PlatformOwnedDrag {
+                state: PlatformOwnedDragState::RestoredInWindow(over),
+                ..
+            }) = self.platform_owned_drag
+            {
+                // `window` itself is not in the map while it is being updated.
+                if let Some(Some(over)) = self.windows.get_mut(over) {
+                    over.refresh();
+                }
+                self.platform_owned_drag = None;
+            } else if suspended {
                 self.platform_owned_drag = None;
             }
             window.refresh();
@@ -3335,6 +3347,17 @@ impl App {
             .as_mut()
             .filter(|drag| drag.dragged_value_payload || drag.source_window == window)
         else {
+            // Another window gets a file drag as `ExternalPaths`, not as the source's value.
+            if let Some(PlatformOwnedDrag {
+                state: PlatformOwnedDragState::RestoredInWindow(source),
+                ..
+            }) = self.platform_owned_drag
+            {
+                if self.hand_restored_drag_to_platform(source) {
+                    // The source may have got no `Exited`, and still shows the drag's view.
+                    self.refresh_windows();
+                }
+            }
             return false;
         };
         // This window takes the drag over even when it is not suspended, because `Entered` can
@@ -3344,11 +3367,6 @@ impl App {
             PlatformOwnedDragState::RestoredInWindow(window),
         );
         let PlatformOwnedDragState::Suspended(drag) = state else {
-            if self.active_drag.is_none() {
-                // It was dropped, and the platform never said that it ended. What enters now
-                // is another drag.
-                self.platform_owned_drag = None;
-            }
             return false;
         };
         self.active_drag = Some(drag);
@@ -3365,6 +3383,14 @@ impl App {
         self.platform_owned_drag
             .as_ref()
             .is_some_and(|drag| matches!(&drag.state, PlatformOwnedDragState::RestoredInWindow(_)))
+    }
+
+    /// Forgets the platform's drag once a release has consumed its value. The platform may
+    /// report its end only much later, or not at all.
+    pub(crate) fn forget_dropped_platform_drag(&mut self) {
+        if self.active_drag.is_none() && self.has_restored_platform_drag() {
+            self.platform_owned_drag = None;
+        }
     }
 
     /// Whether the platform's drag is over another window, which then draws the drag's view.
@@ -3623,6 +3649,18 @@ impl App {
                 if window.removed {
                     cx.hand_restored_drag_to_platform(window_id);
                     cx.end_platform_drag(window_id);
+                    if cx.file_drag_window == Some(window_id) {
+                        cx.file_drag_window = None;
+                        // It will not learn that the files left. The next window they enter
+                        // makes a drag of its own.
+                        if cx
+                            .active_drag
+                            .as_ref()
+                            .is_some_and(|drag| drag.value.is::<crate::ExternalPaths>())
+                        {
+                            cx.active_drag = None;
+                        }
+                    }
                     cx.window_handles.remove(&window_id);
                     cx.windows.remove(window_id);
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {

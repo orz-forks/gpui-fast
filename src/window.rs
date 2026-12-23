@@ -6897,6 +6897,7 @@ impl Window {
                         && cx.active_drag.is_none()
                         && !paths.paths().is_empty()
                     {
+                        cx.file_drag_window = Some(self.handle.window_id());
                         cx.active_drag = Some(AnyDrag {
                             value: Arc::new(paths.clone()),
                             view: cx.new(|_| paths).into(),
@@ -7257,6 +7258,9 @@ impl Window {
                 cx.active_drag = None;
                 self.refresh();
             }
+        }
+        if event.is::<MouseUpEvent>() {
+            cx.forget_dropped_platform_drag();
         }
 
         // Auto-release pointer capture on mouse up
@@ -11709,8 +11713,8 @@ mod tests {
         assert!(!cx.update(|cx| cx.end_platform_drag(drag.window.window_id())));
     }
 
-    fn enter_with_file(window: &mut Window, cx: &mut crate::App) {
-        let paths = ExternalPaths(SmallVec::from_iter([PathBuf::from("/file")]));
+    fn enter_with_file(path: &str, window: &mut Window, cx: &mut crate::App) {
+        let paths = ExternalPaths(SmallVec::from_iter([PathBuf::from(path)]));
         window.dispatch_event(
             FileDropEvent::Entered {
                 position: point(px(30.), px(30.)),
@@ -11733,11 +11737,11 @@ mod tests {
         cx.update_window(drag.window, |_, window, cx| {
             window.dispatch_event(release_at(40.), cx);
             assert!(!cx.has_active_drag());
-            enter_with_file(window, cx);
+            enter_with_file("/first", window, cx);
             // The file's drag is not that value's: it isn't kept when it leaves.
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
             assert!(!cx.has_active_drag());
-            enter_with_file(window, cx);
+            enter_with_file("/second", window, cx);
         })
         .unwrap();
     }
@@ -11751,10 +11755,116 @@ mod tests {
         })
         .unwrap();
         let destination: AnyWindowHandle = cx.add_window(|_, _| Empty).into();
-        cx.update_window(destination, |_, window, cx| enter_with_file(window, cx))
-            .unwrap();
+        cx.update_window(destination, |_, window, cx| {
+            enter_with_file("/file", window, cx)
+        })
+        .unwrap();
         assert!(cx.update(|cx| cx.end_platform_drag(source.window_id())));
         assert!(cx.update(|cx| cx.has_active_drag()));
+    }
+
+    #[gpui::test]
+    fn files_dragged_over_a_window_that_closes_are_forgotten(cx: &mut TestAppContext) {
+        let window: AnyWindowHandle = cx.add_window(|_, _| Empty).into();
+        cx.update_window(window, |_, window, cx| {
+            enter_with_file("/file", window, cx);
+            window.remove_window();
+        })
+        .unwrap();
+        assert!(cx.update(|cx| !cx.has_active_drag()));
+    }
+
+    #[gpui::test]
+    fn file_drag_started_inside_the_window_enters_another_as_paths(cx: &mut TestAppContext) {
+        let source = start_drag(cx, PathBuf::from("/dragged"), true).window;
+        cx.update_window(source, |_, window, cx| {
+            let payload = ExternalDragPayload::Files(FileDragPaths::new([(
+                PathBuf::from("/dragged"),
+                false,
+            )]));
+            assert!(window.start_external_drag(payload, cx));
+        })
+        .unwrap();
+        let destination: AnyWindowHandle = cx.add_window(|_, _| Empty).into();
+        cx.update_window(destination, |_, window, cx| {
+            enter_with_file("/file", window, cx);
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+        })
+        .unwrap();
+        // Back in its own window it is the value again.
+        cx.update_window(source, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths(SmallVec::from_iter([PathBuf::from("/dragged")])),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert_eq!(
+                cx.active_drag
+                    .as_ref()
+                    .and_then(|drag| drag.value.downcast_ref::<PathBuf>()),
+                Some(&PathBuf::from("/dragged"))
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn tooltip_stays_away_when_a_drag_leaves_over_its_element(cx: &mut TestAppContext) {
+        struct TooltipView(Rc<Cell<bool>>);
+        impl Render for TooltipView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let shown = self.0.clone();
+                div().id("tooltip").size_full().tooltip(move |_, cx| {
+                    shown.set(true);
+                    cx.new(|_| Empty).into()
+                })
+            }
+        }
+        let shown = Rc::new(Cell::new(false));
+        let drag = start_external_drag_in_window(cx, true);
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let shown = shown.clone();
+                move |_, _| TooltipView(shown)
+            })
+            .into();
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                FileDropEvent::Pending {
+                    position: point(px(40.), px(30.)),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            window.dispatch_event(crate::MouseExitEvent::default().to_platform_input(), cx);
+        })
+        .unwrap();
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Ended {
+                    result: ExternalDragResult::NotDropped { reason: None },
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(!shown.get());
     }
 
     #[gpui::test]

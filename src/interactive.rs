@@ -825,8 +825,9 @@ impl FileDragPaths {
 ///
 /// For a drag handed over at the window's edge, the drag view draws the dragged item up to
 /// there. Giving the platform the picture the drag view shows, at the same place, keeps the
-/// drag looking the same as it crosses the edge. Without one the platform shows an icon for
-/// each file.
+/// drag looking the same as it crosses the edge. A platform that shows it over the
+/// application's own windows too, as Wayland does, shows it beside the drag view there. Without
+/// one, platforms that have icons for files show those.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct DragImage {
     image: Arc<RenderImage>,
