@@ -34,7 +34,8 @@ use std::{
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
-    connection::Connection,
+    connection::{Connection, RequestConnection as _},
+    errors::ConnectionError,
     protocol::{
         Event,
         xproto::{
@@ -722,18 +723,31 @@ impl Inner {
             if let Some(data_list) = &*data {
                 success = match data_list.iter().find(|d| d.format == event.target) {
                     Some(data) => {
-                        self.server
-                            .conn
-                            .change_property8(
-                                PropMode::REPLACE,
-                                event.requestor,
-                                event.property,
-                                event.target,
-                                &data.bytes,
-                            )
-                            .map_err(into_unknown)?;
-                        self.server.conn.flush().map_err(into_unknown)?;
-                        true
+                        let sent = self.server.conn.change_property8(
+                            PropMode::REPLACE,
+                            event.requestor,
+                            event.property,
+                            event.target,
+                            &data.bytes,
+                        );
+                        match sent {
+                            Ok(_) => {
+                                self.server.conn.flush().map_err(into_unknown)?;
+                                true
+                            }
+                            // An error would end the thread that serves the clipboard, and with
+                            // it every later copy.
+                            Err(ConnectionError::MaximumRequestLengthExceeded) => {
+                                log::warn!(
+                                    "cannot give {} bytes of {} to another program: the X server takes {} at once",
+                                    data.bytes.len(),
+                                    self.atom_name(data.format),
+                                    self.server.conn.maximum_request_bytes(),
+                                );
+                                false
+                            }
+                            Err(error) => return Err(into_unknown(error)),
+                        }
                     }
                     None => false,
                 };
