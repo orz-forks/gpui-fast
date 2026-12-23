@@ -6891,8 +6891,11 @@ impl Window {
             PlatformInput::FileDrop(file_drop) => match file_drop {
                 FileDropEvent::Entered { position, paths } => {
                     self.mouse_position = position;
+                    // Without paths it is a dragged value's, which `App::stop_active_drag` may
+                    // have forgotten while the platform still drags it.
                     if !cx.restore_platform_drag(self.handle.window_id())
                         && cx.active_drag.is_none()
+                        && !paths.paths().is_empty()
                     {
                         cx.active_drag = Some(AnyDrag {
                             value: Arc::new(paths.clone()),
@@ -11706,6 +11709,54 @@ mod tests {
         assert!(!cx.update(|cx| cx.end_platform_drag(drag.window.window_id())));
     }
 
+    fn enter_with_file(window: &mut Window, cx: &mut crate::App) {
+        let paths = ExternalPaths(SmallVec::from_iter([PathBuf::from("/file")]));
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position: point(px(30.), px(30.)),
+                paths: paths.clone(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        assert_eq!(
+            cx.active_drag
+                .as_ref()
+                .and_then(|drag| drag.value.downcast_ref::<ExternalPaths>()),
+            Some(&paths)
+        );
+    }
+
+    #[gpui::test]
+    fn drop_whose_end_the_platform_never_reports_is_forgotten(cx: &mut TestAppContext) {
+        let drag = start_external_drag_in_window(cx, true);
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(release_at(40.), cx);
+            assert!(!cx.has_active_drag());
+            enter_with_file(window, cx);
+            // The file's drag is not that value's: it isn't kept when it leaves.
+            window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+            assert!(!cx.has_active_drag());
+            enter_with_file(window, cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn end_of_a_suspended_drag_leaves_another_windows(cx: &mut TestAppContext) {
+        let source = start_drag(cx, PathBuf::from("/dragged"), true).window;
+        cx.update_window(source, |_, window, cx| {
+            window.dispatch_event(drag_to(-1.), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        let destination: AnyWindowHandle = cx.add_window(|_, _| Empty).into();
+        cx.update_window(destination, |_, window, cx| enter_with_file(window, cx))
+            .unwrap();
+        assert!(cx.update(|cx| cx.end_platform_drag(source.window_id())));
+        assert!(cx.update(|cx| cx.has_active_drag()));
+    }
+
     #[gpui::test]
     fn drag_the_platform_refuses_goes_on_in_the_window(cx: &mut TestAppContext) {
         let drag = start_external_drag_in_window(cx, false);
@@ -11729,6 +11780,17 @@ mod tests {
             assert!(!cx.has_active_drag());
             assert!(cx.stop_active_drag(window));
             assert!(!cx.stop_active_drag(window));
+
+            // The platform goes on with it.
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(30.), px(30.)),
+                    paths: ExternalPaths::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
 
             let paths = ExternalPaths(SmallVec::from_iter([PathBuf::from("/file")]));
             window.dispatch_event(

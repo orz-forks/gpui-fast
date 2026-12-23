@@ -3344,6 +3344,11 @@ impl App {
             PlatformOwnedDragState::RestoredInWindow(window),
         );
         let PlatformOwnedDragState::Suspended(drag) = state else {
+            if self.active_drag.is_none() {
+                // It was dropped, and the platform never said that it ended. What enters now
+                // is another drag.
+                self.platform_owned_drag = None;
+            }
             return false;
         };
         self.active_drag = Some(drag);
@@ -3385,15 +3390,17 @@ impl App {
     }
 
     pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {
-        if !self
+        let Some(drag) = self
             .platform_owned_drag
-            .as_ref()
-            .is_some_and(|drag| drag.source_window == source_window)
-        {
+            .take_if(|drag| drag.source_window == source_window)
+        else {
             return false;
+        };
+        // While it is suspended the active drag is another one: a file drag of this window
+        // that is over another window is that window's `ExternalPaths`.
+        if matches!(drag.state, PlatformOwnedDragState::RestoredInWindow(_)) {
+            self.active_drag = None;
         }
-        self.platform_owned_drag = None;
-        self.active_drag = None;
         true
     }
 
