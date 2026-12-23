@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: tests of other crates can have the platform take a drag (PAR-4).
 use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
     BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
@@ -534,6 +535,13 @@ impl TestAppContext {
     ) {
         self.test_window(window_handle)
             .simulate_scale_factor_change(scale_factor);
+    }
+
+    /// Sets whether the platform takes the drags this window hands it. It refuses them until
+    /// this is called.
+    pub fn set_start_external_drag_result(&self, window_handle: AnyWindowHandle, result: bool) {
+        self.test_window(window_handle)
+            .set_start_external_drag_result(result);
     }
 
     /// Returns true if there's an alert dialog open.
