@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: images are written to the clipboard (PAR-56).
 use std::{
     cell::RefCell,
     env,
@@ -1318,6 +1319,14 @@ pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::S
         }
     }
     state
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
+    item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::Image(image) => Some(image),
+        gpui::ClipboardEntry::String(_) | gpui::ClipboardEntry::ExternalPaths(_) => None,
+    })
 }
 
 #[cfg(feature = "wayland")]

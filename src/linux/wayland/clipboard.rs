@@ -1,4 +1,5 @@
 // Modified for parasol: drags of a value within the application (PAR-4).
+// Modified for parasol: images are written to the clipboard (PAR-56).
 use std::{
     fs::File,
     io::{ErrorKind, Write},
@@ -11,7 +12,7 @@ use strum::IntoEnumIterator;
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
-use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
+use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
 use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 
 /// Text mime types that we'll offer to other programs.
@@ -180,9 +181,30 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub(super) fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    /// The mime types to offer for `item`: its image's, then text.
+    pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
+        let mut types = Vec::new();
+        if let Some(image) = clipboard_image(item) {
+            types.push(image.format.mime_type().to_string());
+        }
+        if item.text().is_some() {
+            types.extend(TEXT_MIME_TYPES.map(str::to_owned));
+        }
+        types
+    }
+
+    pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
+        let Some(contents) = self.contents.as_ref() else {
+            return;
+        };
+        if let Some(image) = clipboard_image(contents)
+            && image.format.mime_type() == mime_type
+        {
+            self.send_bytes(fd, image.bytes.clone());
+        } else if TEXT_MIME_TYPES.contains(&mime_type.as_str())
+            && let Some(text) = contents.text()
+        {
+            self.send_bytes(fd, text.into_bytes());
         }
     }
 
@@ -259,5 +281,92 @@ impl Clipboard {
                 },
             )
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calloop::EventLoop;
+    use std::{
+        io::Read,
+        os::unix::net::UnixStream,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    fn png(bytes: Vec<u8>) -> Image {
+        Image::from_bytes(ImageFormat::Png, bytes)
+    }
+
+    #[test]
+    fn an_image_is_offered_in_its_own_format_and_text_as_text() {
+        let image = ClipboardItem::new_image(&png(vec![1, 2, 3]));
+        assert_eq!(Clipboard::mime_types(&image), ["image/png"]);
+        let text = ClipboardItem::new_string("hello".into());
+        assert_eq!(Clipboard::mime_types(&text), TEXT_MIME_TYPES);
+        let both = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::from("hello".to_owned()),
+                png(vec![1, 2, 3]).into(),
+            ],
+        };
+        assert_eq!(
+            Clipboard::mime_types(&both),
+            [&["image/png"][..], &TEXT_MIME_TYPES[..]].concat()
+        );
+    }
+
+    /// What a program gets that asks for each of `mime_types` while `item` is on the clipboard,
+    /// and only starts to read once it is asked to send.
+    fn received(item: ClipboardItem, mime_types: &[&'static str]) -> Vec<Vec<u8>> {
+        let mime_types = mime_types.to_vec();
+        let (done, result) = mpsc::channel();
+        // In a thread of its own: a write that waits for the reader would never return.
+        std::thread::spawn(move || {
+            let (client, _server) = UnixStream::pair().unwrap();
+            let mut event_loop = EventLoop::<()>::try_new().unwrap();
+            let mut clipboard = Clipboard::new(
+                Connection::from_socket(client).unwrap(),
+                event_loop.handle(),
+            );
+            clipboard.set(item);
+            let received = mime_types.iter().map(|mime_type| {
+                let (mut reader, writer) = std::io::pipe().unwrap();
+                clipboard.send((*mime_type).to_owned(), writer.into());
+                event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+                let reading = std::thread::spawn(move || {
+                    let mut bytes = Vec::new();
+                    reader.read_to_end(&mut bytes).unwrap();
+                    bytes
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !reading.is_finished() && Instant::now() < deadline {
+                    event_loop
+                        .dispatch(Some(Duration::from_millis(10)), &mut ())
+                        .unwrap();
+                }
+                assert!(reading.is_finished(), "{mime_type} never ended");
+                reading.join().unwrap()
+            });
+            done.send(received.collect::<Vec<_>>()).ok();
+        });
+        result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("sending waits for the program that reads")
+    }
+
+    #[test]
+    fn each_type_gets_its_own_bytes() {
+        let item = ClipboardItem {
+            entries: vec![
+                ClipboardEntry::from("hello".to_owned()),
+                png(vec![1, 2, 3]).into(),
+            ],
+        };
+        assert_eq!(
+            received(item, &["image/png", "UTF8_STRING", "image/jpeg"]),
+            [&[1, 2, 3][..], b"hello", b""]
+        );
     }
 }
