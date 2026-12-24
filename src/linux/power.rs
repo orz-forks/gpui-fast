@@ -1,3 +1,5 @@
+// Modified for parasol: the bus of its tests is there for others (PAR-66).
+
 use ashpd::zbus::{
     Connection, Proxy,
     fdo::PropertiesProxy,
@@ -86,7 +88,7 @@ pub(super) async fn monitor_power_mode(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use anyhow::Context as _;
     use futures::{
@@ -101,14 +103,14 @@ mod tests {
         time::Duration,
     };
 
-    struct TestBus(Child);
+    pub(in crate::linux) struct TestBus(Child);
 
     impl TestBus {
         #[expect(
             clippy::disallowed_methods,
             reason = "this integration test owns and reaps a real D-Bus daemon"
         )]
-        fn start() -> anyhow::Result<(Self, String)> {
+        pub(in crate::linux) fn start() -> anyhow::Result<(Self, String)> {
             let child = gpui_util::new_std_command("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
                 .stdout(Stdio::piped())
