@@ -219,6 +219,8 @@ struct Guest {
     pointer: Option<(u32, WlSurface)>,
     cursor_held: bool,
     constraint: Option<ActiveConstraint>,
+    /// The surface whose last lock had a cursor hint.
+    hinted: Option<ObjectId>,
     relative_pointer: Option<ZwpRelativePointerV1>,
     wants_relative_motion: bool,
     text_input_taken: bool,
@@ -417,6 +419,9 @@ pub fn constrain_pointer(
             )),
         };
         region.destroy();
+        if let ConstraintObject::Lock(lock) = &object {
+            forget_hint(&surface, lock);
+        }
         Some(object)
     })
     .flatten();
@@ -431,6 +436,22 @@ pub fn constrain_pointer(
         });
     });
     true
+}
+
+/// KWin keeps the hint of a lock with the surface, and while a frame waits for
+/// the GPU, a new lock does not reset it: the pointer would come back where the
+/// last one wanted it. KWin takes a negative one for none. Another compositor
+/// may not, so it is sent only where there is a hint to forget.
+fn forget_hint(surface: &WlSurface, lock: &ZwpLockedPointerV1) {
+    GUEST.with_borrow_mut(|guest| {
+        if guest
+            .hinted
+            .take_if(|hinted| *hinted == surface.id())
+            .is_some()
+        {
+            lock.set_cursor_position_hint(-1., -1.);
+        }
+    });
 }
 
 /// Takes effect with GPUI's next commit.
@@ -485,12 +506,13 @@ fn region_rectangles(rectangles: &[Bounds<Pixels>]) -> Vec<(i32, i32, i32, i32)>
 pub fn set_cursor_hint(position: Point<Pixels>) {
     GUEST.with_borrow_mut(|guest| {
         if let Some(ActiveConstraint {
+            surface,
             object: ConstraintObject::Lock(lock),
             uncommitted,
-            ..
         }) = &mut guest.constraint
         {
             *uncommitted = true;
+            guest.hinted = Some(surface.id());
             lock.set_cursor_position_hint(position.x.as_f32().into(), position.y.as_f32().into());
         }
     });
