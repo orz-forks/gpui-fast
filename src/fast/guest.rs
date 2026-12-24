@@ -161,7 +161,10 @@ pub enum RawEvent {
         after: u32,
     },
     TextInputDone {
-        /// Whether it answers the last commit made on the object, GPUI's
+        /// The number of the commit it answers, as [`commit_text_input`]
+        /// gives them.
+        serial: u32,
+        /// Whether that is the last commit made on the object, GPUI's
         /// included.
         current: bool,
     },
@@ -554,15 +557,16 @@ pub fn take_text_input(taken: bool) {
     });
 }
 
-/// Sends `state` and a commit. False when the text input is GPUI's or missing.
-pub fn commit_text_input(state: &TextInputState) -> bool {
+/// Sends `state` and a commit, and returns the number of that commit. GPUI's
+/// own are counted too, so an answer to a commit from before the text input was
+/// taken has a lower number than the first one made here. `None` when the text
+/// input is GPUI's or missing.
+pub fn commit_text_input(state: &TextInputState) -> Option<u32> {
     if !text_input_taken() {
-        return false;
+        return None;
     }
     with_client(|client| {
-        let Some(text_input) = &client.text_input else {
-            return false;
-        };
+        let text_input = client.text_input.as_ref()?;
         match state.enabled {
             Some(true) => text_input.enable(),
             Some(false) => text_input.disable(),
@@ -581,9 +585,9 @@ pub fn commit_text_input(state: &TextInputState) -> bool {
             text_input.set_cursor_rectangle(x, y, width, height);
         }
         commit(text_input);
-        true
+        Some(commits(text_input))
     })
-    .unwrap_or(false)
+    .flatten()
 }
 
 /// While taken, GPUI gives up the offer of a drag that enters `surface`, a
@@ -827,6 +831,7 @@ pub(crate) fn text_input(
             after: *after_length,
         }),
         Event::Done { serial } => Some(RawEvent::TextInputDone {
+            serial: *serial,
             current: commits(text_input) == *serial,
         }),
         _ => None,
@@ -1122,7 +1127,7 @@ mod tests {
     fn without_a_client_nothing_can_be_done() {
         assert!(keymap().is_none());
         assert!(!set_cursor(0, Cursor::Hidden));
-        assert!(!commit_text_input(&TextInputState::default()));
+        assert!(commit_text_input(&TextInputState::default()).is_none());
         key_taken();
         take_text_input(true);
         assert!(!text_input_taken(), "it was not taken from anyone");
@@ -1235,9 +1240,9 @@ mod tests {
         assert_eq!(
             told,
             [
-                "TextInputDone { current: false }",
-                "TextInputDone { current: true }",
-                "TextInputDone { current: true }",
+                "TextInputDone { serial: 1, current: false }",
+                "TextInputDone { serial: 2, current: true }",
+                "TextInputDone { serial: 1, current: true }",
             ]
         );
     }
