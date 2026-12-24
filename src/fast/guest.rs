@@ -15,7 +15,10 @@
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use gpui::{AnyWindowHandle, Bounds, Pixels, Point};
@@ -630,6 +633,27 @@ pub fn take_drags(surface: &WlSurface, taken: bool) {
             guest.drag_surfaces.push(id);
         }
     });
+}
+
+/// Held while GPUI destroys a surface.
+static SURFACES: Mutex<()> = Mutex::new(());
+
+/// Runs `run` while GPUI destroys none of its surfaces: for another thread that
+/// reads events of its own queue on GPUI's connection.
+///
+/// The compositor names GPUI's surfaces in some of them, such as the `enter` of
+/// a `wl_data_device`. The bindings read what such an object holds under the
+/// lock of the backend the queue is of, and free it under that of GPUI's.
+///
+/// NB: Nothing in it may wait for the main thread.
+pub fn keep_surfaces(run: &mut dyn FnMut()) {
+    let _surfaces = SURFACES.lock().unwrap_or_else(PoisonError::into_inner);
+    run();
+}
+
+/// How GPUI destroys what the pointer may be on.
+pub(crate) fn destroy_surface(surface: &WlSurface) {
+    keep_surfaces(&mut || surface.destroy());
 }
 
 // What the Wayland client calls.

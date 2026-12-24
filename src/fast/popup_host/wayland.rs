@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: destroys surfaces under the lock of the guest module (PAR-46).
 //! Popups shown beyond a window on Wayland.
 //!
 //! A Wayland client knows nothing of the screen, so the compositor places
@@ -161,7 +162,7 @@ fn hide(host: &mut Host, client: &WaylandClientStatePtr, popup: u64) {
     if let Some(viewport) = popup.viewport.take() {
         viewport.destroy();
     }
-    popup.surface.destroy();
+    crate::fast::guest::destroy_surface(&popup.surface);
 }
 
 fn present(window: &WaylandWindow, frame: &PopupFrame, scene: &Scene) -> anyhow::Result<()> {
@@ -226,7 +227,7 @@ fn open(window: &WaylandWindow, key: &ObjectId, frame: &PopupFrame) -> anyhow::R
         (None, None) => {
             positioner.destroy();
             xdg_surface.destroy();
-            surface.destroy();
+            crate::fast::guest::destroy_surface(&surface);
             anyhow::bail!("a popup's window has no shell surface to open it from");
         }
     };

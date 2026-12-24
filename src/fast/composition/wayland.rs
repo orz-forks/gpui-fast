@@ -279,7 +279,7 @@ impl WaylandSubsurface {
         if let Some(viewport) = self.viewport.take() {
             viewport.destroy();
         }
-        self.surface.destroy();
+        crate::fast::guest::destroy_surface(&self.surface);
     }
 }
 

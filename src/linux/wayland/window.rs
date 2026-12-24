@@ -839,7 +839,7 @@ impl Drop for WaylandWindow {
         }
 
         // The wl_surface itself should always be destroyed last.
-        state.surface.destroy();
+        crate::fast::guest::destroy_surface(&state.surface);
 
         client.drop_window(&surface_id);
         let state_ptr = self.0.clone();
