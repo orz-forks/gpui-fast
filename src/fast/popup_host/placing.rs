@@ -249,6 +249,13 @@ impl Placing {
         }
     }
 
+    /// Where the compositor has the popup, once it answered all it was asked.
+    pub(super) fn settled_at(&self) -> Option<Point<i32>> {
+        self.placed
+            .filter(|_| self.unanswered.is_empty())
+            .map(|(_, at)| at)
+    }
+
     /// The window geometry to commit, in the popup's surface, whose content is
     /// `content` from its top left.
     pub(super) fn geometry(&self, content: Point<i32>) -> Bounds<i32> {

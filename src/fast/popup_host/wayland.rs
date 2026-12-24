@@ -441,7 +441,7 @@ fn redraw(
     }
     // Laid out anew (moved, resized, attached elsewhere): placed again, from
     // the layout.
-    popup.asked = request(frame);
+    let laid_out = std::mem::replace(&mut popup.asked, request(frame)).geometry;
     if popup.xdg_popup.version() >= 3 {
         let key = window.borrow().surface.id();
         let (_, parent_origin) = parent_of(window, &key, frame);
@@ -455,6 +455,20 @@ fn redraw(
             if let Some(at) = moved {
                 popup.placed = Some(Bounds::new(from_parent(parent_origin, at), geometry.size));
             }
+        } else if geometry != laid_out
+            && let Some(at) = popup.placing.settled_at()
+        {
+            // The popup it opens from was moved, and it along with that one.
+            // GPUI has laid it out there since, and would move its content as
+            // far once more: no answer is going to tell it otherwise.
+            let placed = Bounds::new(from_parent(parent_origin, at), geometry.size);
+            popup.placed = Some(placed);
+            HOSTS.with_borrow_mut(|hosts| {
+                if let Some(host) = hosts.get_mut(&key) {
+                    host.placements.insert(frame.id(), (geometry, placed));
+                }
+            });
+            window.0.request_redraw();
         }
     }
     let bounds = frame.bounds();

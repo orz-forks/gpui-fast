@@ -491,6 +491,7 @@ fn the_same_place_is_not_asked_for_again() {
     let at = |x: f32| Bounds::new(point(px(x), px(9.)), size(px(200.), px(100.)));
     assert_eq!(popup.placing.ask(first, at(5.)), None);
     // The next answer is about where it is laid out by then.
+    assert_eq!(popup.placing.settled_at(), Some(point(100, 225)));
     let answer = popup.placing.answer(None, point(100, 225));
     assert_eq!(answer.laid_out, at(5.));
     let moved = Attached {
@@ -502,6 +503,7 @@ fn the_same_place_is_not_asked_for_again() {
         Some(1)
     );
     assert_eq!(popup.placing.ask(moved, at(7.)), None);
+    assert_eq!(popup.placing.settled_at(), None);
     let answer = popup.placing.answer(Some(1), point(101, 225));
     assert_eq!(answer.laid_out, at(7.));
 }
