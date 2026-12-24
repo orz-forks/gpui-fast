@@ -13,7 +13,9 @@
  * the Apache 2.0 or the MIT license at the licensee's choice. The terms
  * and conditions of the chosen license apply to this file.
  */
-// Modified for parasol: images are written to the clipboard (PAR-56).
+// Modified for parasol: images are written to the clipboard (PAR-56), and what
+// is too large for one request to the X server is given in parts, which also
+// have more time as they are read (PAR-73).
 
 // More info about using the clipboard on X11:
 // https://tronche.com/gui/x/icccm/sec-2.html#s-2.6
@@ -35,13 +37,13 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
     connection::{Connection, RequestConnection as _},
-    errors::ConnectionError,
+    errors::{ConnectionError, ReplyError},
     protocol::{
         Event,
         xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
-            PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
-            SelectionRequestEvent, Time, WindowClass,
+            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux,
+            EventMask, PropMode, Property, PropertyNotifyEvent, SELECTION_NOTIFY_EVENT,
+            SelectionNotifyEvent, SelectionRequestEvent, Time, Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -105,7 +107,12 @@ thread_local! {
 // Some clipboard items, like images, may take a very long time to produce a
 // `SelectionNotify`. Multiple seconds long.
 const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(4000);
-const SHORT_TIMEOUT_DUR: Duration = Duration::from_millis(10);
+
+/// How long a program may leave a part of its paste unread before the paste is given up, so that
+/// one that forgot it does not keep what was copied in memory. GTK waits as long.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Other requests on the connection wait while a part is written, those of the UI thread too.
+const MAX_PART_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 enum ManagerHandoverState {
@@ -200,10 +207,33 @@ struct Selection {
 
 #[derive(Debug, Clone)]
 struct ClipboardData {
-    bytes: Vec<u8>,
+    /// Shared with the pastes that are under way.
+    bytes: Arc<Vec<u8>>,
 
     /// The atom representing the format in which the data is encoded.
     format: Atom,
+}
+
+/// A paste that is too large for one request to the X server and goes in parts, each written once
+/// the program has deleted the one before (ICCCM 2.7.2, INCR).
+struct Transfer {
+    requestor: Window,
+    property: Atom,
+    /// What was copied as the paste began, whatever has been copied since.
+    data: ClipboardData,
+    sent: usize,
+    last_progress: Instant,
+    /// Whether it began as the clipboard manager was asked to take over.
+    during_handover: bool,
+}
+
+/// How a request for the selection was answered.
+#[derive(PartialEq, Eq)]
+enum Answer {
+    /// With everything there is to say, a refusal included.
+    Complete,
+    /// With the size alone. The parts follow as a [`Transfer`].
+    InParts,
 }
 
 enum ReadSelNotifyResult {
@@ -435,7 +465,7 @@ impl Inner {
                             // This means we received an indication that an the
                             // data is going to be sent INCRementally. Let's
                             // reset our timeout.
-                            timeout_end += SHORT_TIMEOUT_DUR;
+                            timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
                         }
                         ReadSelNotifyResult::EventNotRecognized => (),
                     }
@@ -454,7 +484,7 @@ impl Inner {
                     )?;
                     if result {
                         return Ok(ClipboardData {
-                            bytes: incr_data,
+                            bytes: incr_data.into(),
                             format: target_format,
                         });
                     }
@@ -615,7 +645,7 @@ impl Inner {
             Ok(ReadSelNotifyResult::IncrStarted)
         } else {
             Ok(ReadSelNotifyResult::GotData(ClipboardData {
-                bytes: reply.value,
+                bytes: reply.value.into(),
                 format: reply.type_,
             }))
         }
@@ -664,21 +694,34 @@ impl Inner {
         }
         incr_data.extend(reply.value);
 
-        // Let's reset our timeout, since we received a valid chunk.
-        *timeout_end = Instant::now() + SHORT_TIMEOUT_DUR;
+        // Let's reset our timeout, since we received a valid chunk. The next one gets as long as
+        // the first answer: on a busy machine it takes more than a few milliseconds.
+        *timeout_end = Instant::now() + LONG_TIMEOUT_DUR;
 
         // Not yet complete
         Ok(false)
     }
 
-    fn handle_selection_request(&self, event: SelectionRequestEvent) -> Result<()> {
+    fn handle_selection_request(
+        &self,
+        event: SelectionRequestEvent,
+        transfers: &mut Vec<Transfer>,
+    ) -> Result<Answer> {
+        // A program that asks again for the same property no longer reads the paste before.
+        if let Some(index) = transfers.iter().position(|transfer| {
+            (transfer.requestor, transfer.property) == (event.requestor, event.property)
+        }) {
+            transfers.swap_remove(index);
+            self.stop_listening(event.requestor, transfers)?;
+        }
+        let mut answer = Answer::Complete;
         let selection = match self.kind_of(event.selection) {
             Some(kind) => kind,
             None => {
                 log::warn!(
                     "Received a selection request to a selection other than the CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
                 );
-                return Ok(());
+                return Ok(answer);
             }
         };
 
@@ -738,13 +781,13 @@ impl Inner {
                             // An error would end the thread that serves the clipboard, and with
                             // it every later copy.
                             Err(ConnectionError::MaximumRequestLengthExceeded) => {
-                                log::warn!(
-                                    "cannot give {} bytes of {} to another program: the X server takes {} at once",
-                                    data.bytes.len(),
-                                    self.atom_name(data.format),
-                                    self.server.conn.maximum_request_bytes(),
-                                );
-                                false
+                                let begun = self.begin_transfer(&event, data.clone())?;
+                                let has_begun = begun.is_some();
+                                if has_begun {
+                                    answer = Answer::InParts;
+                                }
+                                transfers.extend(begun);
+                                has_begun
                             }
                             Err(error) => return Err(into_unknown(error)),
                         }
@@ -783,6 +826,130 @@ impl Inner {
             )
             .map_err(into_unknown)?;
 
+        self.server.conn.flush().map_err(into_unknown)?;
+        Ok(answer)
+    }
+
+    /// Writes the size of what is to come, and listens for the program to ask for the first part.
+    /// Gives `None` if the program is gone.
+    fn begin_transfer(
+        &self,
+        event: &SelectionRequestEvent,
+        data: ClipboardData,
+    ) -> Result<Option<Transfer>> {
+        // The event mask is this connection's own, and not the one the program chose. It has to
+        // be there before the size is, or the first deletion could go unheard.
+        let listening = self
+            .server
+            .conn
+            .change_window_attributes(
+                event.requestor,
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+            )
+            .map_err(into_unknown)?
+            .check();
+        match listening {
+            Ok(()) => {}
+            Err(ReplyError::X11Error(error)) => {
+                log::debug!("a program that pastes is gone: {error:?}");
+                return Ok(None);
+            }
+            Err(ReplyError::ConnectionError(error)) => return Err(into_unknown(error)),
+        }
+        // The size is a lower bound, so one beyond 32 bits is not wrong either.
+        let size = u32::try_from(data.bytes.len()).unwrap_or(u32::MAX);
+        self.server
+            .conn
+            .change_property32(
+                PropMode::REPLACE,
+                event.requestor,
+                event.property,
+                self.atoms.INCR,
+                &[size],
+            )
+            .map_err(into_unknown)?;
+        Ok(Some(Transfer {
+            requestor: event.requestor,
+            property: event.property,
+            data,
+            sent: 0,
+            last_progress: Instant::now(),
+            during_handover: *self.handover_state.lock() == ManagerHandoverState::InProgress,
+        }))
+    }
+
+    /// Writes the next part of a paste, as the program has deleted the one before. Gives the
+    /// transfer back once the program has everything.
+    fn continue_transfer(
+        &self,
+        event: &PropertyNotifyEvent,
+        transfers: &mut Vec<Transfer>,
+    ) -> Result<Option<Transfer>> {
+        if event.state != Property::DELETE {
+            return Ok(None);
+        }
+        let Some(index) = transfers.iter().position(|transfer| {
+            (transfer.requestor, transfer.property) == (event.window, event.atom)
+        }) else {
+            return Ok(None);
+        };
+        let transfer = &mut transfers[index];
+        let rest = &transfer.data.bytes[transfer.sent..];
+        let part_bytes = (self.server.conn.maximum_request_bytes() / 4).min(MAX_PART_BYTES);
+        // After the last part comes an empty one, which says that it was the last.
+        let part = &rest[..rest.len().min(part_bytes)];
+        self.server
+            .conn
+            .change_property8(
+                PropMode::REPLACE,
+                transfer.requestor,
+                transfer.property,
+                transfer.data.format,
+                part,
+            )
+            .map_err(into_unknown)?;
+        self.server.conn.flush().map_err(into_unknown)?;
+        transfer.sent += part.len();
+        transfer.last_progress = Instant::now();
+        if !part.is_empty() {
+            return Ok(None);
+        }
+        let finished = transfers.swap_remove(index);
+        self.stop_listening(finished.requestor, transfers)?;
+        Ok(Some(finished))
+    }
+
+    /// Gives up the pastes that programs have stopped reading.
+    fn drop_stalled_transfers(&self, transfers: &mut Vec<Transfer>, now: Instant) -> Result<()> {
+        while let Some(index) = transfers.iter().position(|transfer| {
+            now.saturating_duration_since(transfer.last_progress) > TRANSFER_TIMEOUT
+        }) {
+            let stalled = transfers.swap_remove(index);
+            log::warn!(
+                "a program stopped reading its paste after {} of {} bytes",
+                stalled.sent,
+                stalled.data.bytes.len(),
+            );
+            self.stop_listening(stalled.requestor, transfers)?;
+        }
+        Ok(())
+    }
+
+    fn stop_listening(&self, window: Window, transfers: &[Transfer]) -> Result<()> {
+        if transfers
+            .iter()
+            .any(|transfer| transfer.requestor == window)
+        {
+            return Ok(());
+        }
+        self.server
+            .conn
+            .change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+            )
+            .map_err(into_unknown)?;
         self.server.conn.flush().map_err(into_unknown)
     }
 
@@ -826,27 +993,26 @@ impl Inner {
         self.server.conn.flush().map_err(into_unknown)?;
 
         *handover_state = ManagerHandoverState::InProgress;
-        let max_handover_duration = Duration::from_millis(100);
+        let mut max_handover_duration = Duration::from_millis(100);
 
-        // Note that we are using a parking_lot condvar here, which doesn't wake up
-        // spuriously
-        let result = self
-            .handover_cv
-            .wait_for(&mut handover_state, max_handover_duration);
+        loop {
+            let result = self
+                .handover_cv
+                .wait_for(&mut handover_state, max_handover_duration);
 
-        if *handover_state == ManagerHandoverState::Finished {
-            return Ok(());
+            if *handover_state == ManagerHandoverState::Finished {
+                return Ok(());
+            }
+            if result.timed_out() {
+                log::warn!(
+                    "Could not hand the clipboard contents over to the clipboard manager. The request timed out."
+                );
+                return Ok(());
+            }
+            // The manager reads what is too large for one request. Now that it is known to, it
+            // gets longer for each part, as the copy would be lost with the rest.
+            max_handover_duration = Duration::from_secs(1);
         }
-        if result.timed_out() {
-            log::warn!(
-                "Could not hand the clipboard contents over to the clipboard manager. The request timed out."
-            );
-            return Ok(());
-        }
-
-        Err(Error::unknown(
-            "The handover was not finished and the condvar didn't time out, yet the condvar wait ended. This should be unreachable.",
-        ))
     }
 }
 
@@ -869,13 +1035,36 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
 
     let mut written = false;
     let mut notified = false;
+    let mut transfers = Vec::new();
 
     loop {
-        match context.server.conn.wait_for_event().map_err(into_unknown)? {
-            Event::DestroyNotify(_) => {
+        let event = context.server.conn.wait_for_event().map_err(into_unknown)?;
+        // Without a timer: whatever is copied next brings a request, if only from the desktop.
+        context.drop_stalled_transfers(&mut transfers, Instant::now())?;
+        match event {
+            Event::DestroyNotify(event) if event.window == context.server.win_id => {
                 // This window is being destroyed.
                 log::trace!("Clipboard server window is being destroyed x_x");
                 return Ok(());
+            }
+            Event::DestroyNotify(event) => {
+                // A program that was pasting is gone.
+                transfers.retain(|transfer: &Transfer| transfer.requestor != event.window);
+            }
+            Event::PropertyNotify(event) => {
+                let finished = context.continue_transfer(&event, &mut transfers)?;
+                let handover_state = context.handover_state.lock();
+                if *handover_state == ManagerHandoverState::InProgress {
+                    if finished.is_some_and(|transfer| transfer.during_handover) {
+                        log::trace!("All parts were written to the clipboard manager.");
+                        written = true;
+                    }
+                    if written && notified {
+                        handover_finished(&context, handover_state);
+                    } else {
+                        context.handover_cv.notify_all();
+                    }
+                }
             }
             Event::SelectionClear(event) => {
                 // TODO: check if this works
@@ -904,8 +1093,8 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                     context.atom_name(event.target),
                 );
                 // Someone is requesting the clipboard content from us.
-                context
-                    .handle_selection_request(event)
+                let answer = context
+                    .handle_selection_request(event, &mut transfers)
                     .map_err(into_unknown)?;
 
                 // if we are in the progress of saving to the clipboard manager
@@ -914,7 +1103,9 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 if *handover_state == ManagerHandoverState::InProgress {
                     // Only set written, when the actual contents were written,
                     // not just a response to what TARGETS we have.
-                    if event.target != context.atoms.TARGETS {
+                    if answer == Answer::InParts {
+                        context.handover_cv.notify_all();
+                    } else if event.target != context.atoms.TARGETS {
                         log::trace!("The contents were written to the clipboard manager.");
                         written = true;
                         // if we have written and notified, make sure to notify that we are done
@@ -1008,14 +1199,14 @@ impl Clipboard {
             && let Some(image) = clipboard_image(item)
         {
             data.push(ClipboardData {
-                bytes: image.bytes.clone(),
+                bytes: image.bytes.clone().into(),
                 format: self.image_format_atom(image.format),
             });
         }
         let text = item.text();
         if text.is_some() || data.is_empty() {
             data.push(ClipboardData {
-                bytes: text.unwrap_or_default().into_bytes(),
+                bytes: text.unwrap_or_default().into_bytes().into(),
                 format: self.inner.atoms.UTF8_STRING,
             });
         }
@@ -1063,9 +1254,9 @@ impl Clipboard {
             self.inner.atom_name(result.format)
         );
 
+        let bytes = Arc::unwrap_or_clone(result.bytes);
         for (format_atom, image_format) in image_entries {
             if result.format == format_atom {
-                let bytes = result.bytes;
                 let id = hash(&bytes);
                 return Ok(ClipboardItem::new_image(&Image {
                     id,
@@ -1078,9 +1269,9 @@ impl Clipboard {
         let text = if result.format == self.inner.atoms.STRING {
             // ISO Latin-1
             // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
-            result.bytes.into_iter().map(|c| c as char).collect()
+            bytes.into_iter().map(|c| c as char).collect()
         } else {
-            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
+            String::from_utf8(bytes).map_err(|_| Error::ConversionFailure)?
         };
         Ok(ClipboardItem::new_string(text))
     }
@@ -1298,3 +1489,7 @@ impl Error {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "clipboard_tests.rs"]
+mod tests;
