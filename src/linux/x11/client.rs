@@ -955,10 +955,19 @@ impl X11Client {
                     }
                 } else if event.type_ == state.atoms.XdndLeave {
                     let position = state.xdnd_state.position;
+                    let modifiers = state.modifiers;
                     drop(state);
                     window
                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
                     window.handle_input(PlatformInput::FileDrop(FileDropEvent::Exited {}));
+                    // The program that drags has the pointer grabbed, so no
+                    // leave comes: what the drag was last over would count as
+                    // under the pointer.
+                    window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
+                        position,
+                        pressed_button: None,
+                        modifiers,
+                    }));
                     self.0.borrow_mut().xdnd_state = Xdnd::default();
                 } else if event.type_ == state.atoms.XdndPosition {
                     if let Ok(pos) = get_reply(
