@@ -417,9 +417,16 @@ fn redraw(
         }
     }
     let bounds = frame.bounds();
+    // A surface is shown at whole logical pixels, and the frame is on whole
+    // device ones: at 1.75x, one shown at the nearest size would be scaled,
+    // its text blurred. The rest, on the right and at the bottom, stays clear.
+    let shown = size(
+        (bounds.size.width.as_f32().ceil() as i32).max(1),
+        (bounds.size.height.as_f32().ceil() as i32).max(1),
+    );
     let device = size(
-        DevicePixels(((bounds.size.width.as_f32() * scale).round() as i32).max(1)),
-        DevicePixels(((bounds.size.height.as_f32() * scale).round() as i32).max(1)),
+        DevicePixels((shown.width as f32 * scale).round() as i32),
+        DevicePixels((shown.height as f32 * scale).round() as i32),
     );
     let config = WgpuSurfaceConfig {
         size: device,
@@ -461,10 +468,7 @@ fn redraw(
     };
     let renderer = popup.renderer.insert(renderer);
     match &popup.viewport {
-        Some(viewport) => viewport.set_destination(
-            (bounds.size.width.as_f32().round() as i32).max(1),
-            (bounds.size.height.as_f32().round() as i32).max(1),
-        ),
+        Some(viewport) => viewport.set_destination(shown.width, shown.height),
         None => popup.surface.set_buffer_scale(scale.ceil().max(1.) as i32),
     }
     let globals = &window.borrow().globals;
