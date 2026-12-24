@@ -2218,11 +2218,11 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 };
                 let was_complete = state.outputs.remove(&id).is_some();
                 state.in_progress_outputs.remove(&id);
-                if let Some(output) = state.wl_outputs.remove(&id)
-                    && output.version() >= wl_output::REQ_RELEASE_SINCE
-                {
-                    output.release();
-                }
+                // Not released: as a surface leaves the output, the compositor
+                // names every `wl_output` of this client, those of another
+                // event queue's surfaces as well. A thread that reads that
+                // queue may be looking at this one just now.
+                state.wl_outputs.remove(&id);
                 if was_complete {
                     drop(state);
                     this.report_displays_changed();
