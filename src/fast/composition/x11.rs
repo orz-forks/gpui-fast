@@ -1075,7 +1075,7 @@ impl OverlayWindow {
         Ok(())
     }
 
-    /// Maps the window the first time it is called, stacked at `place` among
+    /// Maps the window if it is not mapped, stacked at `place` among
     /// the windows kept above window `owner`.
     pub(crate) fn map(
         &mut self,
@@ -1093,6 +1093,19 @@ impl OverlayWindow {
         )?;
         xcb_flush(xcb);
         self.mapped = true;
+        Ok(())
+    }
+
+    /// Takes the window off the screen until [`Self::map`] is called again.
+    pub(crate) fn unmap(&mut self, xcb: &XCBConnection) -> anyhow::Result<()> {
+        if !self.mapped {
+            return Ok(());
+        }
+        check_reply(
+            || "X11 UnmapWindow for the overlay window failed.",
+            xcb.unmap_window(self.x_window),
+        )?;
+        self.mapped = false;
         Ok(())
     }
 

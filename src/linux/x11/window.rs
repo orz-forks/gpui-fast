@@ -1403,10 +1403,16 @@ impl X11WindowStatePtr {
         }
     }
 
+    /// The next frame draws everything anew, reusing nothing of the last one.
+    pub(crate) fn force_render(&self) {
+        self.state.borrow_mut().force_render_after_recovery = true;
+    }
+
     pub(crate) fn set_visibility(&self, visibility: WindowVisibility) {
         if std::mem::replace(&mut self.state.borrow_mut().visibility, visibility) == visibility {
             return;
         }
+        crate::fast::popup_host::x11::visibility_changed(self, visibility.is_visible());
         let callback = self.callbacks.borrow_mut().visibility_change.take();
         if let Some(mut fun) = callback {
             fun(visibility);

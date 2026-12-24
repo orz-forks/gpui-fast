@@ -16,7 +16,10 @@
 //! containing the point it is attached at, else on the window's monitor, the
 //! one containing its centre. Popups follow the window as it moves
 //! (`ConfigureNotify`), and a window that loses the input focus to another
-//! (another application's) hands its popups the press it could not see.
+//! (another application's) hands its popups the press it could not see. They
+//! are off the screen while the window is, as one that was minimized: being
+//! windows of their own, they would stay, and nothing the window draws could
+//! hide them, as it draws nothing.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -499,6 +502,32 @@ pub(crate) fn activated(window: &X11WindowStatePtr, active: bool) {
     });
     if shown {
         window.handle_input(PopupFrame::outside_press());
+    }
+}
+
+/// Forwarded to by `X11WindowStatePtr::set_visibility`: the popups of a hidden
+/// window go off the screen. Those it still has when it is back come with the
+/// frame that is asked for then, which has each of them presented again.
+pub(crate) fn visibility_changed(window: &X11WindowStatePtr, visible: bool) {
+    let xcb = &window.xcb;
+    let has_popups = HOSTS.with_borrow_mut(|hosts| {
+        let Some(host) = hosts.get_mut(&window.x_window) else {
+            return false;
+        };
+        if !visible {
+            for popup in host.shown.values_mut() {
+                popup.window.unmap(xcb).log_err();
+            }
+        }
+        !host.shown.is_empty()
+    });
+    if !has_popups {
+        return;
+    }
+    if visible {
+        window.force_render();
+    } else {
+        xcb_flush(xcb);
     }
 }
 
