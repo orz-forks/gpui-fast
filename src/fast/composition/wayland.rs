@@ -160,7 +160,6 @@ pub(crate) fn forget_input_surfaces(
     state: &mut WaylandClientState,
     closed_window: &WaylandWindowStatePtr,
 ) {
-    crate::fast::popup_host::wayland::window_closed(closed_window);
     state
         .fast_composition_input_surfaces
         .surfaces

@@ -796,6 +796,10 @@ impl Drop for WaylandWindow {
     fn drop(&mut self) {
         self.0.frame_loop.set(FrameLoop::Parked);
 
+        // A popup goes before the window it is opened from, and forgetting its
+        // surface borrows the client, which `drop_window` below holds.
+        crate::fast::popup_host::wayland::window_closed(&self.0);
+
         let mut state = self.0.state.borrow_mut();
         let surface_id = state.surface.id();
 

@@ -587,8 +587,8 @@ pub(crate) fn activated(window: &WaylandWindowStatePtr, active: bool) {
     }
 }
 
-/// Forwarded to by `fast::composition::wayland` as a window closes: its
-/// popups go with it.
+/// Forwarded to by `Drop for WaylandWindow`, before the window's own surface
+/// goes: its popups go with it.
 pub(crate) fn window_closed(window: &WaylandWindowStatePtr) {
     let key = HOSTS.with_borrow(|hosts| {
         hosts
