@@ -2839,7 +2839,19 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, TextInputCommits> for WaylandCl
         _: &QueueHandle<Self>,
     ) {
         let _guest = crate::fast::guest::text_input(text_input, &event);
-        let client = this.get_client();
+        for event in crate::fast::guest::for_gpui(text_input, event) {
+            this.handle_text_input(text_input, event);
+        }
+    }
+}
+
+impl WaylandClientStatePtr {
+    fn handle_text_input(
+        &self,
+        text_input: &zwp_text_input_v3::ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+    ) {
+        let client = self.get_client();
         let mut state = client.borrow_mut();
         match event {
             zwp_text_input_v3::Event::Enter { surface } => {
@@ -2849,11 +2861,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, TextInputCommits> for WaylandCl
                     return;
                 }
                 drop(state);
-                this.enable_ime();
+                self.enable_ime();
             }
             zwp_text_input_v3::Event::Leave { .. } => {
                 drop(state);
-                this.disable_ime();
+                self.disable_ime();
             }
             _ if crate::fast::guest::text_input_taken() => {}
             zwp_text_input_v3::Event::CommitString { text } => {

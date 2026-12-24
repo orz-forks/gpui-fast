@@ -195,7 +195,7 @@ pub enum Constraint {
 }
 
 /// What [`commit_text_input`] sends. A field that is `None` sends nothing.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextInputState {
     /// Whether to send `enable` or `disable`. An `enable` resets the rest.
     pub enabled: Option<bool>,
@@ -222,6 +222,8 @@ struct Guest {
     relative_pointer: Option<ZwpRelativePointerV1>,
     wants_relative_motion: bool,
     text_input_taken: bool,
+    /// Events of the text input whose `done` tells who they are for.
+    text_input_waiting: Vec<zwp_text_input_v3::Event>,
     drag_surfaces: Vec<ObjectId>,
 }
 
@@ -542,11 +544,15 @@ pub fn take_text_input(taken: bool) {
         if before == taken {
             return;
         }
+        GUEST.with_borrow_mut(|guest| guest.text_input_waiting.clear());
         if let Some(text_input) = &state.text_input
             && (before || state.ime_enabled == Some(true))
         {
             text_input.disable();
             commit(text_input);
+            if !taken {
+                given_back(text_input);
+            }
         }
         state.composing = false;
         state.pre_edit_text = None;
@@ -838,6 +844,45 @@ pub(crate) fn text_input(
     })
 }
 
+/// What GPUI is to handle now that `event` came.
+///
+/// While the compositor has not read yet that GPUI got the text input back, it
+/// answers for the field that had it before, and only the `done` tells. Until
+/// then the text waits for its `done`, and goes with one that is too old.
+pub(crate) fn for_gpui(
+    text_input: &ZwpTextInputV3,
+    event: zwp_text_input_v3::Event,
+) -> Vec<zwp_text_input_v3::Event> {
+    use zwp_text_input_v3::Event;
+    let Some(commits) = text_input.data::<TextInputCommits>() else {
+        return vec![event];
+    };
+    GUEST.with_borrow_mut(|guest| {
+        let waiting = &mut guest.text_input_waiting;
+        match event {
+            Event::Done { serial } => {
+                commits.answered.store(serial, Ordering::Relaxed);
+                let mut events = std::mem::take(waiting);
+                if commits.are_answered_for_gpui() || guest.text_input_taken {
+                    events.push(event);
+                    events
+                } else {
+                    Vec::new()
+                }
+            }
+            Event::Enter { .. } | Event::Leave { .. } => {
+                waiting.clear();
+                vec![event]
+            }
+            _ if commits.are_answered_for_gpui() || guest.text_input_taken => vec![event],
+            _ => {
+                waiting.push(event);
+                Vec::new()
+            }
+        }
+    })
+}
+
 /// GPUI gives the event being handled to a window.
 pub(crate) fn note_dispatched() {
     GUEST.with_borrow_mut(|guest| {
@@ -921,23 +966,46 @@ pub(crate) fn drags_taken(surface: &ObjectId, is_foreign: bool) -> bool {
     })
 }
 
-/// How many commits were made on a text input, which the serial of its `done`
-/// counts. The object's own data, so that a new object starts from zero.
+/// The commits of a text input, which the serial of its `done` counts. The
+/// object's own data, so that a new object starts from zero.
 #[derive(Default)]
-pub(crate) struct TextInputCommits(AtomicU32);
+pub(crate) struct TextInputCommits {
+    made: AtomicU32,
+    /// How many there were as GPUI got it back.
+    before_gpui: AtomicU32,
+    /// The serial of the last `done`.
+    answered: AtomicU32,
+}
+
+impl TextInputCommits {
+    fn are_answered_for_gpui(&self) -> bool {
+        let answered = self.answered.load(Ordering::Relaxed);
+        let before = self.before_gpui.load(Ordering::Relaxed);
+        // The numbers begin again after the last one.
+        answered.wrapping_sub(before) <= u32::MAX / 2
+    }
+}
 
 /// Every commit on the text input goes through here.
 pub(crate) fn commit(text_input: &ZwpTextInputV3) {
-    if let Some(TextInputCommits(count)) = text_input.data() {
-        count.fetch_add(1, Ordering::Relaxed);
+    if let Some(commits) = text_input.data::<TextInputCommits>() {
+        commits.made.fetch_add(1, Ordering::Relaxed);
     }
     text_input.commit();
 }
 
+/// The last commit was the one that took it from the field it was lent to.
+fn given_back(text_input: &ZwpTextInputV3) {
+    if let Some(commits) = text_input.data::<TextInputCommits>() {
+        let made = commits.made.load(Ordering::Relaxed);
+        commits.before_gpui.store(made, Ordering::Relaxed);
+    }
+}
+
 fn commits(text_input: &ZwpTextInputV3) -> u32 {
     text_input
-        .data()
-        .map_or(0, |TextInputCommits(count)| count.load(Ordering::Relaxed))
+        .data::<TextInputCommits>()
+        .map_or(0, |commits| commits.made.load(Ordering::Relaxed))
 }
 
 delegate_noop!(WaylandClientStatePtr: ignore ZwpPointerConstraintsV1);
@@ -1163,6 +1231,7 @@ mod tests {
     struct State;
 
     delegate_noop!(State: ignore WlSeat);
+    delegate_noop!(State: ignore WlSurface);
     delegate_noop!(State: ignore ZwpTextInputManagerV3);
 
     impl Dispatch<WlRegistry, ()> for State {
@@ -1177,6 +1246,11 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// The text input's events that were GPUI's to handle.
+        static HANDLED: RefCell<Vec<String>> = RefCell::default();
+    }
+
     impl Dispatch<ZwpTextInputV3, TextInputCommits> for State {
         fn event(
             _: &mut Self,
@@ -1187,16 +1261,40 @@ mod tests {
             _: &QueueHandle<Self>,
         ) {
             let _guest = text_input(object, &event);
+            let events = for_gpui(object, event);
+            HANDLED.with_borrow_mut(|handled| {
+                handled.extend(events.iter().map(|event| match event {
+                    zwp_text_input_v3::Event::CommitString { text } => format!("{text:?}"),
+                    zwp_text_input_v3::Event::Done { serial } => format!("done {serial}"),
+                    event => format!("{event:?}"),
+                }));
+            });
         }
     }
 
-    /// `zwp_text_input_v3.done(serial)` on `object`, as a compositor sends it.
-    fn send_done(server: &mut UnixStream, object: &ZwpTextInputV3, serial: u32) {
-        const DONE: u32 = 5;
-        let words = [object.id().protocol_id(), 12 << 16 | DONE, serial];
-        for word in words {
+    fn handled() -> Vec<String> {
+        HANDLED.take()
+    }
+
+    /// An event of `object`, as a compositor sends it.
+    fn send(server: &mut UnixStream, object: &ZwpTextInputV3, event: u32, arguments: &[u32]) {
+        let length = 8 + 4 * arguments.len() as u32;
+        let head = [object.id().protocol_id(), length << 16 | event];
+        for word in head.iter().chain(arguments) {
             server.write_all(&word.to_ne_bytes()).unwrap();
         }
+    }
+
+    fn send_done(server: &mut UnixStream, object: &ZwpTextInputV3, serial: u32) {
+        send(server, object, 5, &[serial]);
+    }
+
+    /// `commit_string` with a text of up to three bytes.
+    fn send_text(server: &mut UnixStream, object: &ZwpTextInputV3, text: &str) {
+        let mut padded = [0; 4];
+        padded[..text.len()].copy_from_slice(text.as_bytes());
+        let length = text.len() as u32 + 1;
+        send(server, object, 3, &[length, u32::from_ne_bytes(padded)]);
     }
 
     fn receive(queue: &mut EventQueue<State>) {
@@ -1204,17 +1302,43 @@ mod tests {
         queue.dispatch_pending(&mut State).unwrap();
     }
 
+    struct Session {
+        server: UnixStream,
+        connection: Connection,
+        queue: EventQueue<State>,
+        seat: WlSeat,
+        manager: ZwpTextInputManagerV3,
+        surface: WlSurface,
+    }
+
+    fn session() -> Session {
+        let (client, server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let queue = connection.new_event_queue::<State>();
+        let qh = queue.handle();
+        let registry = connection.display().get_registry(&qh, ());
+        Session {
+            seat: registry.bind(1, wl_seat::EVT_NAME_SINCE, &qh, ()),
+            manager: registry.bind(2, zwp_text_input_manager_v3::REQ_DESTROY_SINCE, &qh, ()),
+            surface: registry.bind(3, 1, &qh, ()),
+            server,
+            connection,
+            queue,
+        }
+    }
+
     #[test]
     fn a_done_answers_the_last_commit_on_its_object() {
         let heard = heard();
-        let (client, mut server) = UnixStream::pair().unwrap();
-        let connection = Connection::from_socket(client).unwrap();
-        let mut queue = connection.new_event_queue::<State>();
+        let Session {
+            mut server,
+            connection,
+            mut queue,
+            seat,
+            manager,
+            ..
+        } = session();
         let qh = queue.handle();
-        let registry = connection.display().get_registry(&qh, ());
-        let seat: WlSeat = registry.bind(1, wl_seat::EVT_NAME_SINCE, &qh, ());
-        let manager: ZwpTextInputManagerV3 =
-            registry.bind(2, zwp_text_input_manager_v3::REQ_DESTROY_SINCE, &qh, ());
         let first = manager.get_text_input(&seat, &qh, TextInputCommits::default());
 
         commit(&first);
@@ -1245,5 +1369,82 @@ mod tests {
                 "TextInputDone { serial: 1, current: true }",
             ]
         );
+    }
+
+    #[test]
+    fn a_text_for_the_field_before_does_not_come_to_gpui() {
+        let Session {
+            mut server,
+            connection,
+            mut queue,
+            seat,
+            manager,
+            ..
+        } = session();
+        let object = manager.get_text_input(&seat, &queue.handle(), TextInputCommits::default());
+        let mut answer = |text: &str, serial| {
+            send_text(&mut server, &object, text);
+            send_done(&mut server, &object, serial);
+            receive(&mut queue);
+            handled()
+        };
+        commit(&object);
+        connection.flush().unwrap();
+        assert_eq!(answer("a", 1), ["Some(\"a\")", "done 1"]);
+
+        // It was lent, described once, and given back.
+        GUEST.with_borrow_mut(|guest| guest.text_input_taken = true);
+        commit(&object);
+        commit(&object);
+        GUEST.with_borrow_mut(|guest| guest.text_input_taken = false);
+        commit(&object);
+        given_back(&object);
+        commit(&object);
+        connection.flush().unwrap();
+        assert!(answer("b", 1).is_empty());
+        assert!(answer("c", 3).is_empty());
+        // A compositor need not answer each commit.
+        assert_eq!(answer("d", 5), ["Some(\"d\")", "done 5"]);
+        assert_eq!(answer("e", 5), ["Some(\"e\")", "done 5"]);
+    }
+
+    #[test]
+    fn a_text_that_waits_goes_with_the_window() {
+        let Session {
+            mut server,
+            connection,
+            mut queue,
+            seat,
+            manager,
+            surface,
+        } = session();
+        let object = manager.get_text_input(&seat, &queue.handle(), TextInputCommits::default());
+        commit(&object);
+        given_back(&object);
+        connection.flush().unwrap();
+        send_text(&mut server, &object, "a");
+        const LEAVE: u32 = 1;
+        send(&mut server, &object, LEAVE, &[surface.id().protocol_id()]);
+        send_done(&mut server, &object, 1);
+        receive(&mut queue);
+        let handled = handled();
+        assert_eq!(handled.last().unwrap(), "done 1");
+        assert!(
+            !handled.iter().any(|event| event.contains("\"a\"")),
+            "{handled:?}"
+        );
+    }
+
+    #[test]
+    fn the_numbers_of_commits_begin_again() {
+        let commits = TextInputCommits::default();
+        assert!(commits.are_answered_for_gpui());
+        commits.before_gpui.store(1, Ordering::Relaxed);
+        commits.answered.store(u32::MAX, Ordering::Relaxed);
+        assert!(!commits.are_answered_for_gpui());
+        commits.answered.store(1, Ordering::Relaxed);
+        assert!(commits.are_answered_for_gpui());
+        commits.before_gpui.store(u32::MAX, Ordering::Relaxed);
+        assert!(commits.are_answered_for_gpui());
     }
 }
