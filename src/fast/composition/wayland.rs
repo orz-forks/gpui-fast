@@ -1,5 +1,6 @@
 // Modified by Longbridge for gpui-fast.
 // Modified for parasol: drags over a composed surface go to its window (PAR-4).
+// Modified for parasol: knows its surfaces from those of others (PAR-46).
 //! Window composition on Wayland (zed-industries/zed#62379).
 //!
 //! Every composition surface other than the window's own `wl_surface` is a
@@ -52,6 +53,10 @@ pub(crate) struct InputSurfaces {
 }
 
 impl InputSurfaces {
+    pub(crate) fn contains(&self, surface: &ObjectId) -> bool {
+        self.surfaces.contains_key(surface)
+    }
+
     fn window_position(&self, surface: &ObjectId, position: Point<Pixels>) -> Point<Pixels> {
         let Some(surface) = self.surfaces.get(surface) else {
             return position;

@@ -4,6 +4,7 @@
 // Modified for parasol: seat devices follow their capability, the text input the seat (PAR-33).
 // Modified for parasol: drags of a value within the application, with a picture (PAR-4).
 // Modified for parasol: images are written to the clipboard (PAR-56).
+// Modified for parasol: raw input, and lending of the cursor and the text input (PAR-46).
 use std::{
     cell::{RefCell, RefMut},
     fs::File,
@@ -50,6 +51,7 @@ use wayland_client::{
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
 };
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1;
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
@@ -60,6 +62,7 @@ use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
     zwp_primary_selection_source_v1,
 };
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     ContentHint, ContentPurpose,
 };
@@ -93,6 +96,7 @@ use super::{
     window::{ImeInput, WaylandWindowStatePtr},
 };
 
+use crate::fast::guest::TextInputCommits;
 use crate::linux::{
     DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
     capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
@@ -131,7 +135,7 @@ const UNKNOWN_KEYBOARD_LAYOUT_NAME: SharedString = SharedString::new_static("unk
 const XDG_ACTIVATION_TOKEN_ENV_VAR: &str = "XDG_ACTIVATION_TOKEN";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ImeCursorRectangle {
+pub(crate) struct ImeCursorRectangle {
     x: i32,
     y: i32,
     width: i32,
@@ -160,7 +164,7 @@ impl ImeCursorRectangleSink for zwp_text_input_v3::ZwpTextInputV3 {
     }
 
     fn commit_ime_state(&self) {
-        self.commit();
+        crate::fast::guest::commit(self);
     }
 }
 
@@ -272,6 +276,9 @@ pub(crate) struct Globals {
         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
     pub(crate) text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
     pub(crate) gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
+    pub(crate) pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+    pub(crate) relative_pointers:
+        Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     pub(crate) dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub(crate) system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
     pub(crate) executor: ForegroundExecutor,
@@ -324,6 +331,8 @@ impl Globals {
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
+            pointer_constraints: globals.bind(&qh, 1..=1, ()).ok(),
+            relative_pointers: globals.bind(&qh, 1..=1, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
             executor,
@@ -371,27 +380,27 @@ pub(crate) struct Output {
 
 pub(crate) struct WaylandClientState {
     serial_tracker: SerialTracker,
-    globals: Globals,
+    pub(crate) globals: Globals,
     wl_display: wl_display::WlDisplay,
     pub(super) gpu_context: GpuContext,
     pub(super) compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     seat_capabilities: wl_seat::Capability,
-    wl_pointer: Option<wl_pointer::WlPointer>,
+    pub(crate) wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
-    cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+    pub(crate) cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
-    text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
-    pre_edit_text: Option<String>,
-    ime_pre_edit: Option<String>,
-    ime_pre_edit_range: Option<Range<usize>>,
-    composing: bool,
-    last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
+    pub(crate) text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
+    pub(crate) pre_edit_text: Option<String>,
+    pub(crate) ime_pre_edit: Option<String>,
+    pub(crate) ime_pre_edit_range: Option<Range<usize>>,
+    pub(crate) composing: bool,
+    pub(crate) last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
-    windows: FxHashMap<ObjectId, WaylandWindowStatePtr>,
+    pub(crate) windows: FxHashMap<ObjectId, WaylandWindowStatePtr>,
     pub(crate) fast_composition_input_surfaces: crate::fast::composition::wayland::InputSurfaces,
     // Output to scale mapping
     outputs: FxHashMap<ObjectId, Output>,
@@ -402,12 +411,12 @@ pub(crate) struct WaylandClientState {
     // Registry global names of the outputs, for `global_remove`.
     output_globals: FxHashMap<u32, ObjectId>,
     keyboard_layout: LinuxKeyboardLayout,
-    keymap_state: Option<xkb::State>,
-    compose_state: Option<xkb::compose::State>,
+    pub(crate) keymap_state: Option<xkb::State>,
+    pub(crate) compose_state: Option<xkb::compose::State>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
     click: ClickState,
-    repeat: KeyRepeat,
+    pub(crate) repeat: KeyRepeat,
     pub(crate) modifiers: Modifiers,
     pub(super) capslock: Capslock,
     pub(super) mouse_location: Option<Point<Pixels>>,
@@ -423,7 +432,7 @@ pub(crate) struct WaylandClientState {
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
-    cursor_hidden_window: Option<WaylandWindowStatePtr>,
+    pub(crate) cursor_hidden_window: Option<WaylandWindowStatePtr>,
     clipboard: Clipboard,
     data_offers: Vec<DataOffer<WlDataOffer>>,
     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
@@ -434,7 +443,7 @@ pub(crate) struct WaylandClientState {
     /// Long-lived sources this client registered on the loop, removed when it drops.
     registrations: Vec<RegistrationToken>,
     common: Rc<RefCell<LinuxCommon>>,
-    ime_enabled: Option<bool>,
+    pub(crate) ime_enabled: Option<bool>,
 }
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
@@ -854,7 +863,7 @@ impl KeyRepeat {
         }
     }
 
-    fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         self.current_id += 1;
         self.current_keycode = None;
         self.held = None;
@@ -1136,7 +1145,7 @@ impl WaylandClientStatePtr {
             }
             state = client.borrow_mut();
         }
-        text_input.commit();
+        crate::fast::guest::commit(&text_input);
         state.last_ime_cursor_rectangle = cursor_rectangle;
         state.text_input = Some(text_input);
     }
@@ -1148,7 +1157,7 @@ impl WaylandClientStatePtr {
         state.composing = false;
         if let Some(text_input) = &state.text_input {
             text_input.disable();
-            text_input.commit();
+            crate::fast::guest::commit(text_input);
         }
     }
 
@@ -1158,6 +1167,9 @@ impl WaylandClientStatePtr {
     }
 
     pub(super) fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        if crate::fast::guest::text_input_taken() {
+            return;
+        }
         let client = self.get_client();
         let mut state = client.borrow_mut();
         if state.pre_edit_text.is_some() {
@@ -1211,6 +1223,7 @@ impl WaylandClientStatePtr {
         let client = self.get_client();
         let mut state = client.borrow_mut();
         let closed_window = state.windows.remove(surface_id).unwrap();
+        crate::fast::guest::window_closed(surface_id);
         crate::fast::composition::wayland::forget_input_surfaces(&mut state, &closed_window);
         if let Some(window) = state.mouse_focused_window.take()
             && !window.ptr_eq(&closed_window)
@@ -1253,7 +1266,7 @@ impl WaylandClientStatePtr {
 
 impl WaylandClientState {
     fn hide_cursor_until_mouse_moves(&mut self) {
-        if self.cursor_hidden_window.is_some() {
+        if self.cursor_hidden_window.is_some() || crate::fast::guest::cursor_held() {
             return;
         }
         let Some(focused_window) = self.mouse_focused_window.clone() else {
@@ -1311,6 +1324,7 @@ impl WaylandClientState {
     fn remove_keyboard(&mut self) {
         if let Some(wl_keyboard) = self.wl_keyboard.take() {
             wl_keyboard.release();
+            crate::fast::guest::keyboard_lost();
             // The events still on their way to the released keyboard are
             // dropped, the held key's release among them.
             self.repeat.stop();
@@ -1333,9 +1347,11 @@ impl WaylandClientState {
         );
 
         self.wl_pointer = Some(pointer);
+        crate::fast::guest::pointer_made(self);
     }
 
     fn remove_pointer(&mut self) -> Option<(WaylandWindowStatePtr, PlatformInput)> {
+        crate::fast::guest::pointer_lost();
         if let Some(pinch_gesture) = self.pinch_gesture.take()
             && pinch_gesture.version() >= zwp_pointer_gesture_pinch_v1::REQ_DESTROY_SINCE
         {
@@ -1396,6 +1412,7 @@ impl Drop for WaylandConnection {
 
         let mut state = self.0.borrow_mut();
         state.windows.clear();
+        crate::fast::guest::disconnected();
 
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
@@ -1583,7 +1600,9 @@ impl WaylandConnection {
         let text_input = globals
             .text_input_manager
             .as_ref()
-            .map(|text_input_manager| text_input_manager.get_text_input(&seat, &qh, ()));
+            .map(|text_input_manager| {
+                text_input_manager.get_text_input(&seat, &qh, TextInputCommits::default())
+            });
 
         let cursor = Cursor::new(&conn, &globals, 24);
 
@@ -1760,6 +1779,8 @@ impl WaylandConnection {
             .roundtrip(&mut pointer)
             .context("failed to receive initial Wayland state")
             .log_err();
+        // Not before the round trip: it can come while the `App` is borrowed.
+        crate::fast::guest::connected(&client.0);
 
         client.register_source(
             crate::fast::wayland_connection::insert_source(&handle, conn, event_queue, pointer),
@@ -1895,7 +1916,7 @@ impl WaylandConnection {
         state.cursor_style = Some(style);
 
         // Don't clobber the invisible cursor; restore reads back from `cursor_style`.
-        if state.cursor_hidden_window.is_some() {
+        if state.cursor_hidden_window.is_some() || crate::fast::guest::cursor_held() {
             return;
         }
 
@@ -2134,6 +2155,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        let _guest = crate::fast::guest::seat();
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
@@ -2156,11 +2178,18 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     state.destroy_text_input();
                     state.wl_seat.release();
                     let seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
-                    state.text_input = state
-                        .globals
-                        .text_input_manager
-                        .as_ref()
-                        .map(|text_input_manager| text_input_manager.get_text_input(&seat, qh, ()));
+                    state.text_input =
+                        state
+                            .globals
+                            .text_input_manager
+                            .as_ref()
+                            .map(|text_input_manager| {
+                                text_input_manager.get_text_input(
+                                    &seat,
+                                    qh,
+                                    TextInputCommits::default(),
+                                )
+                            });
                     state.wl_seat = seat;
                     drop(state);
                     if let Some((window, input)) = left {
@@ -2534,6 +2563,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
+            let _guest = crate::fast::guest::seat();
             let client = state.get_client();
             let mut state = client.borrow_mut();
             // KWin sends this whenever any capability changes (each nkctl run
@@ -2571,6 +2601,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let _guest = crate::fast::guest::keyboard(&event);
         let client = this.get_client();
         let mut state = client.borrow_mut();
         match event {
@@ -2798,19 +2829,25 @@ fn keymap_from_fd(context: &xkb::Context, fd: OwnedFd, size: usize) -> anyhow::R
     Ok(unsafe { xkb::Keymap::from_raw_ptr(keymap) })
 }
 
-impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, TextInputCommits> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
         text_input: &zwp_text_input_v3::ZwpTextInputV3,
         event: <zwp_text_input_v3::ZwpTextInputV3 as Proxy>::Event,
-        _: &(),
+        _: &TextInputCommits,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let _guest = crate::fast::guest::text_input(text_input, &event);
         let client = this.get_client();
         let mut state = client.borrow_mut();
         match event {
-            zwp_text_input_v3::Event::Enter { .. } => {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                if crate::fast::guest::text_input_taken()
+                    || get_window(&mut state, &surface.id()).is_none()
+                {
+                    return;
+                }
                 drop(state);
                 this.enable_ime();
             }
@@ -2818,6 +2855,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 drop(state);
                 this.disable_ime();
             }
+            _ if crate::fast::guest::text_input_taken() => {}
             zwp_text_input_v3::Event::CommitString { text } => {
                 state.composing = false;
                 let Some(window) = state.keyboard_focused_window.clone() else {
@@ -2944,6 +2982,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        let _guest = crate::fast::guest::pointer(&event);
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
@@ -3446,10 +3485,29 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 if let Some(data_offer) = data_offer {
                     let offer = take_offer(&mut state.data_offers, &data_offer);
                     let surface_id = surface.id();
-                    let Some(drag_window) = crate::fast::composition::wayland::get_pointer_window(
+                    let offers = |mime_type| {
+                        offer
+                            .as_ref()
+                            .is_some_and(|offer| offer.has_mime_type(mime_type))
+                    };
+                    let is_own_value = offers(DRAGGED_VALUE_MIME_TYPE)
+                        && state
+                            .external_drag
+                            .as_ref()
+                            .is_some_and(|drag| drag.progress.dragged_value_payload);
+                    let drag_window = crate::fast::composition::wayland::get_pointer_window(
                         &mut state,
                         &surface_id,
-                    ) else {
+                    );
+                    let is_foreign = drag_window.is_none()
+                        && !state.fast_composition_input_surfaces.contains(&surface_id);
+                    if !is_own_value && crate::fast::guest::drags_taken(&surface_id, is_foreign) {
+                        // Not refused: the source would hear that over the answer of whoever
+                        // takes the drags here.
+                        data_offer.destroy();
+                        return;
+                    }
+                    let Some(drag_window) = drag_window else {
                         state.drag.refuse(data_offer, serial);
                         return;
                     };
@@ -3460,12 +3518,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     );
                     state.drag.surface = Some(surface_id);
 
-                    if offer.is_some_and(|offer| offer.has_mime_type(DRAGGED_VALUE_MIME_TYPE)) {
-                        let is_own_drag = state
-                            .external_drag
-                            .as_ref()
-                            .is_some_and(|drag| drag.progress.dragged_value_payload);
-                        if !is_own_drag {
+                    if offers(DRAGGED_VALUE_MIME_TYPE) {
+                        if !is_own_value {
                             state.drag.refuse(data_offer, serial);
                             return;
                         }
@@ -3483,6 +3537,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         return;
                     }
 
+                    if offers(FILE_LIST_MIME_TYPE) {
+                        data_offer.accept(serial, Some(FILE_LIST_MIME_TYPE.to_string()));
+                    }
                     let uri_read_generation = state.drag.begin_uri_read();
 
                     const ACTIONS: DndAction = DndAction::Copy;
@@ -3613,14 +3670,6 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
 
         if let wl_data_offer::Event::Offer { mime_type } = event {
-            // Drag and drop
-            if mime_type == FILE_LIST_MIME_TYPE {
-                let serial = state.serial_tracker.get(SerialKind::DataDevice);
-                let mime_type = mime_type.clone();
-                data_offer.accept(serial.as_raw(), Some(mime_type));
-            }
-
-            // Clipboard
             if let Some(offer) = state
                 .data_offers
                 .iter_mut()

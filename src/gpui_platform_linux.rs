@@ -3,4 +3,6 @@
 mod fast;
 mod linux;
 
+#[cfg(feature = "wayland")]
+pub use fast::guest;
 pub use linux::{current_platform, linux_platform};

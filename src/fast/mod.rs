@@ -9,6 +9,8 @@
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) mod composition;
+#[cfg(feature = "wayland")]
+pub mod guest;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) mod popup_host;
 #[cfg(feature = "wayland")]

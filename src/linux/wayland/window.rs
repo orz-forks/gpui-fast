@@ -1,5 +1,6 @@
 // Modified by Longbridge for gpui-fast.
 // Modified for parasol: a blocked window learns that a drag ended, drags have a picture (PAR-4).
+// Modified for parasol: tells the guest module what goes to a window (PAR-46).
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
@@ -1092,7 +1093,7 @@ impl WaylandWindowStatePtr {
 
     fn update_ime_enabled(&self) {
         let mut state = self.state.borrow_mut();
-        if !state.active {
+        if !state.active || crate::fast::guest::text_input_taken() {
             return;
         }
         let client = state.client.clone();
@@ -1647,6 +1648,7 @@ impl WaylandWindowStatePtr {
             PlatformInput::FileDrop(FileDropEvent::Ended { .. }) => input,
             _ => return,
         };
+        crate::fast::guest::note_dispatched();
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
