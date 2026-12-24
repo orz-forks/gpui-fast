@@ -222,8 +222,8 @@ struct Guest {
     pointer: Option<(u32, WlSurface)>,
     cursor_held: bool,
     constraint: Option<ActiveConstraint>,
-    /// The surface whose last lock had a cursor hint.
-    hinted: Option<ObjectId>,
+    /// The windows' surfaces whose last lock had a cursor hint.
+    hinted: Vec<ObjectId>,
     relative_pointer: Option<ZwpRelativePointerV1>,
     wants_relative_motion: bool,
     text_input_taken: bool,
@@ -234,6 +234,15 @@ struct Guest {
 
 thread_local! {
     static GUEST: RefCell<Guest> = RefCell::default();
+}
+
+impl Guest {
+    /// Forgets that a lock on `surface` had a hint. Returns whether one had.
+    fn take_hinted(&mut self, surface: &ObjectId) -> bool {
+        let before = self.hinted.len();
+        self.hinted.retain(|hinted| hinted != surface);
+        self.hinted.len() != before
+    }
 }
 
 struct ActiveConstraint {
@@ -447,11 +456,7 @@ pub fn constrain_pointer(
 /// may not, so it is sent only where there is a hint to forget.
 fn forget_hint(surface: &WlSurface, lock: &ZwpLockedPointerV1) {
     GUEST.with_borrow_mut(|guest| {
-        if guest
-            .hinted
-            .take_if(|hinted| *hinted == surface.id())
-            .is_some()
-        {
+        if guest.take_hinted(&surface.id()) {
             lock.set_cursor_position_hint(-1., -1.);
         }
     });
@@ -515,7 +520,10 @@ pub fn set_cursor_hint(position: Point<Pixels>) {
         }) = &mut guest.constraint
         {
             *uncommitted = true;
-            guest.hinted = Some(surface.id());
+            let surface = surface.id();
+            if !guest.hinted.contains(&surface) {
+                guest.hinted.push(surface);
+            }
             lock.set_cursor_position_hint(position.x.as_f32().into(), position.y.as_f32().into());
         }
     });
@@ -987,6 +995,7 @@ pub(crate) fn pointer_made(state: &WaylandClientState) {
 
 pub(crate) fn window_closed(surface: &ObjectId) {
     let constraint = GUEST.with_borrow_mut(|guest| {
+        guest.take_hinted(surface);
         guest
             .constraint
             .take_if(|constraint| constraint.surface.id() == *surface)
