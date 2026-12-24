@@ -1,5 +1,6 @@
 // Modified by Longbridge for gpui-fast.
 // Modified for parasol: images are written to the clipboard (PAR-56).
+// Modified for parasol: a pipe that never ends is given up (PAR-46).
 use std::{
     cell::RefCell,
     env,
@@ -1340,7 +1341,14 @@ pub(super) fn read_fd_with_timeout(
     fd.set_non_blocking(true)?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
+    // The main thread waits here: a writer that goes on with a little at a time
+    // must not keep it for good.
+    let limit = timeout * 4;
+    let start = std::time::Instant::now();
     loop {
+        if start.elapsed() > limit {
+            anyhow::bail!("timed out after {limit:?} with data still coming");
+        }
         let mut poll_fds = [filedescriptor::pollfd {
             fd: fd.as_raw_fd(),
             events: filedescriptor::POLLIN,
@@ -2007,6 +2015,23 @@ mod tests {
             let bytes = read_fd_with_timeout(pipe.read, timeout).unwrap();
             writer.join().unwrap();
             assert_eq!(bytes, vec![b'x'; 1000 * chunks]);
+        }
+
+        #[test]
+        fn a_writer_that_never_ends_is_given_up() {
+            let pipe = filedescriptor::Pipe::new().unwrap();
+            let mut write = pipe.write;
+            let writer = std::thread::spawn(move || {
+                while write.write_all(b"x").is_ok() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            let err = read_fd_with_timeout(pipe.read, Duration::from_millis(50)).unwrap_err();
+            assert!(
+                err.to_string().contains("still coming"),
+                "unexpected error: {err}"
+            );
+            writer.join().unwrap();
         }
 
         #[test]

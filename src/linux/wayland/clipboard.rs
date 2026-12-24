@@ -1,8 +1,10 @@
 // Modified for parasol: drags of a value within the application (PAR-4).
-// Modified for parasol: images are written to the clipboard (PAR-56).
+// Modified for parasol: images are written to the clipboard (PAR-56), and a
+// program that does not hand over what is pasted is asked once (PAR-46).
 use std::{
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    time::Duration,
 };
 
 use calloop::{LoopHandle, PostAction};
@@ -79,7 +81,25 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.iter().any(|t| t == mime_type)
     }
 
-    fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
+    /// The text, or else the image. Whoever does not hand over one of them does
+    /// not hand over the next either, and the main thread waits for each.
+    fn read(&self, connection: &Connection, timeout: Duration) -> Option<ClipboardItem> {
+        let item = match self.read_text(connection, timeout) {
+            Ok(None) => self.read_image(connection, timeout),
+            item => item,
+        };
+        item.unwrap_or_else(|err| {
+            log::error!("error reading clipboard pipe: {err:?}");
+            None
+        })
+    }
+
+    fn read_bytes(
+        &self,
+        connection: &Connection,
+        mime_type: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
         let pipe = Pipe::new().unwrap();
         self.inner.receive_data(mime_type.to_string(), unsafe {
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
@@ -89,27 +109,27 @@ impl<T: ReceiveData> DataOffer<T> {
 
         connection.flush().unwrap();
 
-        match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                log::error!("error reading clipboard pipe: {err:?}");
-                None
-            }
-        }
+        read_fd_with_timeout(fd, timeout)
     }
 
-    fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let mime_type = self.mime_types.iter().find(|&mime_type| {
+    fn read_text(
+        &self,
+        connection: &Connection,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<ClipboardItem>> {
+        let Some(mime_type) = self.mime_types.iter().find(|&mime_type| {
             ALLOWED_TEXT_MIME_TYPES
                 .iter()
                 .any(|&allowed| allowed == mime_type)
-        })?;
-        let bytes = self.read_bytes(connection, mime_type)?;
+        }) else {
+            return Ok(None);
+        };
+        let bytes = self.read_bytes(connection, mime_type, timeout)?;
         let text_content = match String::from_utf8(bytes) {
             Ok(content) => content,
             Err(e) => {
                 log::error!("Failed to convert clipboard content to UTF-8: {}", e);
-                return None;
+                return Ok(None);
             }
         };
 
@@ -117,24 +137,27 @@ impl<T: ReceiveData> DataOffer<T> {
         // copying from eg: firefox inserts a lot of blank
         // lines, and that is super annoying.
         let result = text_content.replace("\r\n", "\n");
-        Some(ClipboardItem::new_string(result))
+        Ok(Some(ClipboardItem::new_string(result)))
     }
 
-    fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
+    fn read_image(
+        &self,
+        connection: &Connection,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<ClipboardItem>> {
         for format in ImageFormat::iter() {
             let mime_type = format.mime_type();
             if !self.has_mime_type(mime_type) {
                 continue;
             }
 
-            if let Some(bytes) = self.read_bytes(connection, mime_type) {
-                let id = hash(&bytes);
-                return Some(ClipboardItem {
-                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
-                });
-            }
+            let bytes = self.read_bytes(connection, mime_type, timeout)?;
+            let id = hash(&bytes);
+            return Ok(Some(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
+            }));
         }
-        None
+        Ok(None)
     }
 }
 
@@ -227,9 +250,7 @@ impl Clipboard {
             return self.contents.clone();
         }
 
-        let item = offer
-            .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection))?;
+        let item = offer.read(&self.connection, PIPE_READ_TIMEOUT)?;
 
         self.cached_read = Some(item.clone());
         Some(item)
@@ -245,9 +266,7 @@ impl Clipboard {
             return self.primary_contents.clone();
         }
 
-        let item = offer
-            .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection))?;
+        let item = offer.read(&self.connection, PIPE_READ_TIMEOUT)?;
 
         self.cached_primary_read = Some(item.clone());
         Some(item)
@@ -291,10 +310,7 @@ mod tests {
     use super::*;
     use calloop::EventLoop;
     use std::{
-        io::Read,
-        os::unix::net::UnixStream,
-        sync::mpsc,
-        time::{Duration, Instant},
+        cell::RefCell, fs::File, io::Read, os::unix::net::UnixStream, sync::mpsc, time::Instant,
     };
 
     fn png(bytes: Vec<u8>) -> Image {
@@ -316,6 +332,61 @@ mod tests {
         assert_eq!(
             Clipboard::mime_types(&both),
             [&["image/png"][..], &TEXT_MIME_TYPES[..]].concat()
+        );
+    }
+
+    /// A program that hands over what is in `data`, and for any other type
+    /// keeps the pipe without a word.
+    #[derive(Default)]
+    struct Source {
+        data: Vec<(&'static str, &'static [u8])>,
+        asked: RefCell<Vec<String>>,
+        kept: RefCell<Vec<File>>,
+    }
+
+    impl ReceiveData for Source {
+        fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+            let mut pipe = File::from(fd.try_clone_to_owned().unwrap());
+            match self.data.iter().find(|(kind, _)| *kind == mime_type) {
+                Some((_, bytes)) => pipe.write_all(bytes).unwrap(),
+                None => self.kept.borrow_mut().push(pipe),
+            }
+            self.asked.borrow_mut().push(mime_type);
+        }
+    }
+
+    /// What is pasted, and the types that were asked for.
+    fn pasted(source: Source, types: &[&str]) -> (Option<ClipboardItem>, Vec<String>) {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(source);
+        for kind in types {
+            offer.add_mime_type((*kind).to_owned());
+        }
+        let item = offer.read(&connection, Duration::from_millis(50));
+        (item, offer.inner.asked.take())
+    }
+
+    #[test]
+    fn a_program_that_does_not_answer_is_asked_once() {
+        let types = ["image/png", "image/jpeg", "UTF8_STRING", "image/webp"];
+        let (item, asked) = pasted(Source::default(), &types);
+        assert_eq!((item, asked), (None, vec!["UTF8_STRING".to_owned()]));
+        let (item, asked) = pasted(Source::default(), &types[..2]);
+        assert!(item.is_none());
+        assert_eq!(asked.len(), 1, "{asked:?}");
+    }
+
+    #[test]
+    fn what_is_no_text_is_pasted_as_an_image() {
+        let source = Source {
+            data: vec![("UTF8_STRING", b"\xff"), ("image/png", b"png")],
+            ..Source::default()
+        };
+        let (item, _) = pasted(source, &["UTF8_STRING", "image/png"]);
+        assert_eq!(
+            item.as_ref().and_then(clipboard_image).unwrap().bytes,
+            b"png"
         );
     }
 
