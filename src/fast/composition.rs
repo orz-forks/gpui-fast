@@ -1,5 +1,6 @@
 // Modified by Longbridge for gpui-fast.
-// Modified for parasol: drags leaving over a native surface are dispatched as elsewhere (PAR-4).
+// Modified for parasol: drags leaving over a native surface are dispatched as elsewhere (PAR-4),
+// and deferred draws are hit in the order they are painted (PAR-89).
 //! Window composition: native views between GPUI's content and its overlays.
 //!
 //! Ported from zed-industries/zed#62379. A window paints one scene, as
@@ -643,6 +644,7 @@ pub(crate) fn record_input(window: &mut Window, id: HitboxId) {
 pub(crate) fn finish_input(window: &mut Window) {
     synchronize_geometry(window);
     let scale = window.scale_factor();
+    let back_to_front = crate::fast::pointer::hitboxes_back_to_front(&window.next_frame);
     let state = window.fast_composition.0.borrow();
     let input = &mut window.next_frame.fast_composition_input;
     if !state.enabled || state.platform_surfaces.is_empty() {
@@ -659,7 +661,11 @@ pub(crate) fn finish_input(window: &mut Window) {
         });
         input.order.push((surface, native));
     }
-    for hitbox in &window.next_frame.hitboxes {
+    let hitboxes = &window.next_frame.hitboxes;
+    for hitbox in back_to_front
+        .into_iter()
+        .flat_map(|range| &hitboxes[range])
+    {
         let surface = input
             .owners
             .get(&hitbox.id)
@@ -2287,6 +2293,26 @@ pub(crate) mod tests {
         Rc::new(ManagedPlatformSurface::new(test_platform_surface(), &state))
     }
 
+    /// Has `window` compose, with a native surface below its overlays, which
+    /// it cannot ask of the test platform.
+    pub(crate) fn compose_with_native_surface(
+        window: &Window,
+    ) -> Rc<dyn PlatformSurfaceAttachment> {
+        let mut state = window.fast_composition.0.borrow_mut();
+        state.enabled = true;
+        let overlay = state.overlay_surface;
+        let id = state
+            .tree
+            .insert(CompositionSurfaceKind::Native, None)
+            .unwrap();
+        state.tree.place_below(id, overlay).unwrap();
+        let native = Rc::new(ManagedPlatformSurface::new(test_platform_surface(), &state));
+        state.platform_surfaces.insert(id, native.clone());
+        // What handing the platform its order records, bottom to top.
+        state.input_order = state.tree.flattened();
+        native
+    }
+
     /// Positions one native surface from the root view and another from a
     /// deferred draw, or both from the root view.
     struct Hosts {
@@ -2578,19 +2604,8 @@ pub(crate) mod tests {
         let button_builds = Rc::new(Cell::new(0));
         let mut button = None;
         let window = cx.add_window(|window, cx| {
-            let mut state = window.fast_composition.0.borrow_mut();
-            state.enabled = true;
-            let overlay = state.overlay_surface;
-            let id = state
-                .tree
-                .insert(CompositionSurfaceKind::Native, None)
-                .unwrap();
-            state.tree.place_below(id, overlay).unwrap();
-            let native = Rc::new(ManagedPlatformSurface::new(test_platform_surface(), &state));
-            state.platform_surfaces.insert(id, native.clone());
-            // What handing the platform its order records, bottom to top.
-            state.input_order = state.tree.flattened();
-            drop(state);
+            let native = compose_with_native_surface(window);
+            let overlay = window.fast_composition.0.borrow().overlay_surface;
             let entity = cx.new(|_| Button {
                 builds: button_builds.clone(),
             });

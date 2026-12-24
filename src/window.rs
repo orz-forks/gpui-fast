@@ -1,5 +1,6 @@
 // Modified by Longbridge for gpui-fast.
-// Modified for parasol: drags between windows of the application (PAR-4).
+// Modified for parasol: drags between windows of the application (PAR-4), and
+// deferred draws are hit in the order they are painted (PAR-89).
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1215,7 +1216,9 @@ impl Frame {
         }
         let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
-        for hitbox in self.hitboxes.iter().rev() {
+        let ranges = crate::fast::pointer::hitboxes_back_to_front(self);
+        let front_to_back = ranges.into_iter().rev();
+        for hitbox in front_to_back.flat_map(|range| self.hitboxes[range].iter().rev()) {
             let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
             if bounds.contains(&position) {
                 hit_test.ids.push(hitbox.id);

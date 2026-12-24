@@ -1,4 +1,5 @@
 // Modified by Longbridge for gpui-fast.
+// Modified for parasol: deferred draws are hit in the order they are painted (PAR-89).
 //! `fast::pointer`: hover clears when the pointer leaves through the window edge.
 
 use crate::{AppContext, InputEvent, InteractiveElement};
@@ -274,5 +275,86 @@ mod hover_style_after_window_exit {
         .unwrap();
         assert_eq!(group_width.get(), px(10.));
         assert_eq!(hover_width.get(), px(10.));
+    }
+}
+
+/// What is deferred inside a deferred draw is prepainted a round later than
+/// all that is not. A press goes by what is painted over what all the same.
+#[crate::test]
+fn a_press_goes_to_what_is_painted_on_top(cx: &mut TestAppContext) {
+    use crate::{AnyElement, StatefulInteractiveElement, deferred};
+    use std::{cell::RefCell, rc::Rc};
+
+    /// What the pressed layers are called.
+    type Pressed = Rc<RefCell<Vec<&'static str>>>;
+
+    fn layer(
+        name: &'static str,
+        priority: usize,
+        inside: Option<AnyElement>,
+        pressed: &Pressed,
+    ) -> AnyElement {
+        let pressed = pressed.clone();
+        let layer = div()
+            .id(name)
+            .absolute()
+            .top_0()
+            .left_0()
+            .size(px(40.))
+            .occlude()
+            .on_click(move |_, _, _| pressed.borrow_mut().push(name))
+            .children(inside);
+        deferred(layer).with_priority(priority).into_any_element()
+    }
+
+    struct Layers {
+        bar: Option<usize>,
+        pressed: Pressed,
+    }
+
+    impl Render for Layers {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let pressed = &self.pressed;
+            // The innermost has the lowest priority, and is in the others.
+            let innermost = layer("innermost", 0, None, pressed);
+            let inner = layer("inner", 21, Some(innermost), pressed);
+            div()
+                .size_full()
+                .child(layer("outer", 20, Some(inner), pressed))
+                .children(
+                    self.bar
+                        .map(|priority| layer("bar", priority, None, pressed)),
+                )
+        }
+    }
+
+    for composes in [false, true] {
+        let pressed = Pressed::default();
+        let (view, cx) = cx.add_window_view(|window, _| {
+            if composes {
+                crate::fast::composition::tests::compose_with_native_surface(window);
+            }
+            Layers {
+                bar: None,
+                pressed: pressed.clone(),
+            }
+        });
+        for (bar, expected) in [
+            (None, "innermost"),
+            (Some(80), "bar"),
+            (Some(10), "innermost"),
+        ] {
+            view.update(cx, |view, cx| {
+                view.bar = bar;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_click(point(px(10.), px(10.)), Default::default());
+            assert_eq!(
+                std::mem::take(&mut *pressed.borrow_mut()),
+                [expected],
+                "with the bar at {bar:?}"
+            );
+        }
     }
 }
