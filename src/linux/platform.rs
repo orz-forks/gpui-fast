@@ -1,6 +1,7 @@
 // Modified by Longbridge for gpui-fast.
 // Modified for parasol: images are written to the clipboard (PAR-56).
 // Modified for parasol: a pipe that never ends is given up (PAR-46).
+// Modified for parasol: notifications dismissed last go before the end (PAR-66).
 use std::{
     cell::RefCell,
     env,
@@ -671,6 +672,7 @@ impl Platform for LinuxPlatform {
         if let Some(mut fun) = quit {
             fun();
         }
+        self.with_common(|common| common.system_notifications.finish());
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
     }

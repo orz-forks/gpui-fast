@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::pin::pin;
 use std::rc::Rc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::Duration;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -26,6 +28,9 @@ const PATH: &str = "/org/freedesktop/Notifications";
 /// rather than a specific action button.
 const DEFAULT_ACTION: &str = "default";
 
+/// How long a service that does not answer may hold up the end of the application.
+const FINISH_TIMEOUT: Duration = Duration::from_millis(500);
+
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
 
 enum Request {
@@ -41,6 +46,8 @@ enum Request {
 pub(crate) struct SystemNotificationState {
     /// To the task that talks to the notification service, which the first notification starts.
     requests: Option<mpsc::UnboundedSender<Request>>,
+    /// Disconnects as that task ends.
+    served: Option<Receiver<()>>,
     response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
     response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
     callback: ResponseCallback,
@@ -52,6 +59,7 @@ impl SystemNotificationState {
         let (response_sender, response_receiver) = mpsc::unbounded();
         Self {
             requests: None,
+            served: None,
             response_sender,
             response_receiver: Some(response_receiver),
             callback: Rc::new(RefCell::new(None)),
@@ -67,12 +75,14 @@ impl SystemNotificationState {
     ) {
         let requests = self.requests.get_or_insert_with(|| {
             let (sender, receiver) = mpsc::unbounded();
+            let (serving, served) = channel();
+            self.served = Some(served);
+            let responses = self.response_sender.clone();
             executor
-                .spawn(serve(
-                    receiver,
-                    self.response_sender.clone(),
-                    Connection::session,
-                ))
+                .spawn(async move {
+                    serve(receiver, responses, Connection::session).await;
+                    drop(serving);
+                })
                 .detach();
             sender
         });
@@ -92,6 +102,17 @@ impl SystemNotificationState {
                     tag: tag.to_owned(),
                 })
                 .ok();
+        }
+    }
+
+    /// Waits until the service was asked for everything. Called before the process exits, which
+    /// would otherwise leave notifications there that were dismissed last.
+    pub(crate) fn finish(&mut self) {
+        self.requests = None;
+        if let Some(served) = self.served.take()
+            && served.recv_timeout(FINISH_TIMEOUT) == Err(RecvTimeoutError::Timeout)
+        {
+            log::warn!("the notification service does not answer");
         }
     }
 

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::linux::power::tests::TestBus;
+use futures::channel::oneshot;
 use gpui::SystemNotificationAction;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -119,6 +120,7 @@ struct Desktop {
     asked: mpsc::UnboundedReceiver<Asked>,
     requests: mpsc::UnboundedSender<Request>,
     responses: mpsc::UnboundedReceiver<SystemNotificationResponse>,
+    ended: oneshot::Receiver<()>,
 }
 
 async fn start_service(
@@ -202,17 +204,18 @@ fn with_desktop(steps: impl AsyncFnOnce(&mut Desktop)) {
         let (service, asked) = start_service(&address, 0).await;
         let (requests, request_receiver) = mpsc::unbounded();
         let (response_sender, responses) = mpsc::unbounded();
-        let task = serve(request_receiver, response_sender, {
-            let address = address.clone();
-            move || {
-                let address = address.clone();
-                async move {
-                    zbus::connection::Builder::address(address.as_str())
-                        .build()
-                        .await
-                }
-            }
-        });
+        let (ending, ended) = oneshot::channel();
+        let bus_address = address.clone();
+        let task = async move {
+            serve(request_receiver, response_sender, || async {
+                zbus::connection::Builder::address(bus_address.as_str())
+                    .build()
+                    .await
+            })
+            .await;
+            ending.send(()).ok();
+            future::pending::<std::convert::Infallible>().await
+        };
         let mut desktop = Desktop {
             _bus: bus,
             address,
@@ -220,13 +223,14 @@ fn with_desktop(steps: impl AsyncFnOnce(&mut Desktop)) {
             asked,
             requests,
             responses,
+            ended,
         };
         let (task, steps) = (pin!(task), pin!(steps(&mut desktop)));
         let steps = future::select(task, steps);
         let timeout = async_io::Timer::after(Duration::from_secs(15));
         match future::select(steps, timeout).await {
             Either::Left((Either::Right(_), _)) => {}
-            Either::Left((Either::Left(_), _)) => panic!("the task ended early"),
+            Either::Left((Either::Left((never, _)), _)) => match never {},
             Either::Right(_) => panic!("timed out"),
         }
     });
@@ -328,5 +332,23 @@ fn an_answer_behind_many_signals_arrives() {
         let next = desktop.show("next", "title").await;
         click(&desktop.service, next, DEFAULT_ACTION).await;
         assert_eq!(desktop.activated().await, ("next".to_owned(), None));
+    });
+}
+
+#[test]
+fn what_was_dismissed_last_is_closed_before_the_end() {
+    with_desktop(async |desktop| {
+        for title in ["one", "two", "three"] {
+            desktop.show("a", title).await;
+        }
+        desktop.dismiss("a");
+        desktop.requests.close_channel();
+        (&mut desktop.ended).await.unwrap();
+        let mut closed = Vec::new();
+        while let Ok(Asked::Close(id)) = desktop.asked.try_recv() {
+            closed.push(id);
+        }
+        closed.sort();
+        assert_eq!(closed, [1, 2, 3]);
     });
 }
