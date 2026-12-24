@@ -4,6 +4,8 @@
 //! window per popup on X11 ([`x11`]).
 
 #[cfg(feature = "wayland")]
+mod placing;
+#[cfg(feature = "wayland")]
 pub(crate) mod wayland;
 #[cfg(feature = "x11")]
 pub(crate) mod x11;

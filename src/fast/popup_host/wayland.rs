@@ -10,7 +10,8 @@
 //! compositor may flip, slide or resize into view
 //! (`gpui::AnchoredPlacement`); any other popup exactly where it is. Nothing
 //! is drawn before the first configure; each configure tells GPUI where the
-//! popup went, which moves its content there in the frame it asks for.
+//! popup went, which moves its content there in the frame it asks for. A popup
+//! that changes size does not jump before that ([`super::placing`]).
 //!
 //! Its input region is what can be hit in it, and its pointer input is the
 //! window's, moved by where its content is in the window. The window losing
@@ -42,6 +43,8 @@ use crate::{
     },
 };
 
+use super::placing::{Attached, Placing, whole_point, whole_size};
+
 /// The most renderers of hidden popups a window keeps for its next ones.
 const SPARE_RENDERERS: usize = 4;
 
@@ -70,12 +73,25 @@ struct Popup {
     presented: PopupFrame,
     /// What the positioner last asked for.
     asked: Request,
+    placing: Placing,
     /// Where the compositor placed it, in window coordinates, once it did.
     placed: Option<Bounds<Pixels>>,
     /// The placement the last `xdg_popup.configure` gave, until its
     /// `xdg_surface.configure`.
-    pending: Option<Bounds<Pixels>>,
-    next_token: u32,
+    pending: Option<Configured>,
+    /// The token of the `xdg_popup.repositioned` that came before it.
+    repositioned: Option<u32>,
+    /// Whether what it was last given to draw is on its surface. Otherwise the
+    /// surface's next commit would show the frame before at the new size.
+    drawn: bool,
+}
+
+/// What an `xdg_popup.configure` gave.
+struct Configured {
+    /// The placement, in window coordinates.
+    bounds: Bounds<Pixels>,
+    /// Its place relative to the parent's window geometry.
+    at: gpui::Point<i32>,
 }
 
 /// What a popup's protocol objects carry, to find it again.
@@ -196,7 +212,8 @@ fn open(window: &WaylandWindow, key: &ObjectId, frame: &PopupFrame) -> anyhow::R
         .wm_base
         .get_xdg_surface(&surface, &globals.qh, popup_key.clone());
     let request = request(frame);
-    let positioner = positioner(globals, &request, parent_origin);
+    let attached = attached(&request, parent_origin);
+    let positioner = positioner(globals, &request, &attached);
     let xdg_popup = match (&parent_xdg, window.0.layer_surface()) {
         (Some(parent), _) => {
             xdg_surface.get_popup(Some(parent), &positioner, &globals.qh, popup_key)
@@ -215,7 +232,8 @@ fn open(window: &WaylandWindow, key: &ObjectId, frame: &PopupFrame) -> anyhow::R
     };
     positioner.destroy();
     // Once the surface has its role, before its first commit.
-    set_geometry(&xdg_surface, &request);
+    let placing = Placing::new(attached, request.geometry);
+    set_geometry(&xdg_surface, placing.geometry(request.content()));
     surface.commit();
     Ok(Popup {
         surface,
@@ -226,9 +244,11 @@ fn open(window: &WaylandWindow, key: &ObjectId, frame: &PopupFrame) -> anyhow::R
         parent: frame.parent(),
         presented: frame.clone(),
         asked: request,
+        placing,
         placed: None,
         pending: None,
-        next_token: 0,
+        repositioned: None,
+        drawn: false,
     })
 }
 
@@ -255,7 +275,6 @@ fn parent_of(
 /// What a popup is placed from, every time, never from where the compositor
 /// placed it before: where GPUI laid it out (without the shift following the
 /// last placement), in window coordinates.
-#[derive(Clone, PartialEq)]
 struct Request {
     /// The box the compositor places, the popup's window geometry: the bounds
     /// `anchored` laid itself out at, or the whole frame.
@@ -263,6 +282,13 @@ struct Request {
     /// The popup's surface, around it: shadows and room for motion.
     frame: Bounds<Pixels>,
     anchored: Option<AnchoredPlacement>,
+}
+
+impl Request {
+    /// Where the box is in the popup's surface.
+    fn content(&self) -> gpui::Point<i32> {
+        whole_point(self.geometry.origin - self.frame.origin)
+    }
 }
 
 fn request(frame: &PopupFrame) -> Request {
@@ -286,63 +312,73 @@ fn request(frame: &PopupFrame) -> Request {
     }
 }
 
-/// Sets the popup's window geometry to the box the compositor places, in its
+/// Sets the popup's window geometry, the box the compositor places, in its
 /// surface's coordinates.
-fn set_geometry(xdg_surface: &xdg_surface::XdgSurface, request: &Request) {
-    let local = request.geometry.origin - request.frame.origin;
+fn set_geometry(xdg_surface: &xdg_surface::XdgSurface, geometry: Bounds<i32>) {
     xdg_surface.set_window_geometry(
-        local.x.as_f32().round() as i32,
-        local.y.as_f32().round() as i32,
-        (request.geometry.size.width.as_f32().round() as i32).max(1),
-        (request.geometry.size.height.as_f32().round() as i32).max(1),
+        geometry.origin.x,
+        geometry.origin.y,
+        geometry.size.width,
+        geometry.size.height,
     );
 }
 
-/// A positioner that, unconstrained, puts the popup's window geometry where
-/// GPUI laid it out: for a popup `anchored` placed, attached as it is, for any
-/// other exactly there. Relative to the parent's window geometry at
-/// `parent_origin`.
-fn positioner(
-    globals: &crate::linux::Globals,
-    request: &Request,
-    parent_origin: gpui::Point<Pixels>,
-) -> xdg_positioner::XdgPositioner {
-    let positioner = globals.wm_base.create_positioner(&globals.qh, ());
+/// What the popup's positioner says, relative to the parent's window geometry
+/// at `parent_origin`: unconstrained, its window geometry goes where GPUI laid
+/// it out, for a popup `anchored` placed attached as it is, for any other
+/// exactly there.
+fn attached(request: &Request, parent_origin: gpui::Point<Pixels>) -> Attached {
     let geometry = request.geometry;
-    positioner.set_size(
-        (geometry.size.width.as_f32().round() as i32).max(1),
-        (geometry.size.height.as_f32().round() as i32).max(1),
-    );
-    let (target, target_anchor, gravity, adjustment, offset) = match &request.anchored {
+    let (target, target_anchor, anchor, offset) = match &request.anchored {
         Some(anchored) => (
             anchored.target,
             anchored.target_anchor,
-            gravity(anchored.anchor),
-            adjustment(anchored),
+            anchored.anchor,
             anchored.offset,
         ),
         None => (
             Bounds::new(geometry.origin, size(px(1.), px(1.))),
             Anchor::TopLeft,
-            xdg_positioner::Gravity::BottomRight,
-            xdg_positioner::ConstraintAdjustment::None,
+            Anchor::TopLeft,
             gpui::Point::default(),
         ),
     };
-    // An anchor rectangle needs a size; it is relative to the parent.
+    Attached {
+        size: whole_size(geometry.size),
+        // An anchor rectangle needs a size.
+        target: Bounds::new(
+            whole_point(target.origin - parent_origin),
+            whole_size(target.size),
+        ),
+        target_anchor,
+        anchor,
+        offset: whole_point(offset),
+    }
+}
+
+fn positioner(
+    globals: &crate::linux::Globals,
+    request: &Request,
+    attached: &Attached,
+) -> xdg_positioner::XdgPositioner {
+    let positioner = globals.wm_base.create_positioner(&globals.qh, ());
+    let target = attached.target;
+    positioner.set_size(attached.size.width, attached.size.height);
     positioner.set_anchor_rect(
-        (target.origin.x - parent_origin.x).as_f32().round() as i32,
-        (target.origin.y - parent_origin.y).as_f32().round() as i32,
-        (target.size.width.as_f32().round() as i32).max(1),
-        (target.size.height.as_f32().round() as i32).max(1),
+        target.origin.x,
+        target.origin.y,
+        target.size.width,
+        target.size.height,
     );
-    positioner.set_anchor(anchor(target_anchor));
-    positioner.set_gravity(gravity);
-    positioner.set_constraint_adjustment(adjustment);
-    positioner.set_offset(
-        offset.x.as_f32().round() as i32,
-        offset.y.as_f32().round() as i32,
+    positioner.set_anchor(anchor(attached.target_anchor));
+    positioner.set_gravity(gravity(attached.anchor));
+    positioner.set_constraint_adjustment(
+        request
+            .anchored
+            .as_ref()
+            .map_or(xdg_positioner::ConstraintAdjustment::None, adjustment),
     );
+    positioner.set_offset(attached.offset.x, attached.offset.y);
     if positioner.version() >= 3 {
         positioner.set_reactive();
     }
@@ -398,22 +434,27 @@ fn redraw(
     scale: f32,
 ) -> anyhow::Result<()> {
     popup.presented = frame.clone();
+    popup.drawn = false;
     if popup.placed.is_none() {
         // Not configured yet: nothing may be drawn.
         return Ok(());
     }
     // Laid out anew (moved, resized, attached elsewhere): placed again, from
     // the layout.
-    let asked = request(frame);
-    if asked != popup.asked {
-        popup.asked = asked;
-        if popup.xdg_popup.version() >= 3 {
-            let key = window.borrow().surface.id();
-            let (_, parent_origin) = parent_of(window, &key, frame);
-            let positioner = positioner(&window.borrow().globals, &popup.asked, parent_origin);
-            popup.next_token += 1;
-            popup.xdg_popup.reposition(&positioner, popup.next_token);
+    popup.asked = request(frame);
+    if popup.xdg_popup.version() >= 3 {
+        let key = window.borrow().surface.id();
+        let (_, parent_origin) = parent_of(window, &key, frame);
+        let attached = attached(&popup.asked, parent_origin);
+        let geometry = popup.asked.geometry;
+        if let Some((token, moved)) = popup.placing.ask(attached, geometry) {
+            let positioner = positioner(&window.borrow().globals, &popup.asked, &attached);
+            popup.xdg_popup.reposition(&positioner, token);
             positioner.destroy();
+            // What opens from it is placed from there.
+            if let Some(at) = moved {
+                popup.placed = Some(Bounds::new(from_parent(parent_origin, at), geometry.size));
+            }
         }
     }
     let bounds = frame.bounds();
@@ -485,9 +526,25 @@ fn redraw(
     route_popup(client, popup.surface.id(), &window.0, bounds.origin);
     // With every buffer: a compositor may drop the geometry the first,
     // buffer-less commit carried, which lies outside an empty surface.
-    set_geometry(&popup.xdg_surface, &popup.asked);
-    renderer.draw(scene);
+    let content = popup.asked.content();
+    let geometry = if popup.xdg_popup.version() >= 3 {
+        popup.placing.geometry(content)
+    } else {
+        // It stays where it opened, and is not placed again.
+        Bounds::new(content, whole_size(popup.asked.geometry.size))
+    };
+    set_geometry(&popup.xdg_surface, geometry);
+    popup.drawn = renderer.draw(scene);
+    if popup.drawn {
+        popup.placing.committed(geometry);
+    }
     Ok(())
+}
+
+/// A place relative to a parent whose window geometry is at `parent_origin`,
+/// in window coordinates.
+fn from_parent(parent_origin: gpui::Point<Pixels>, at: gpui::Point<i32>) -> gpui::Point<Pixels> {
+    parent_origin + point(px(at.x as f32), px(at.y as f32))
 }
 
 impl Dispatch<xdg_popup::XdgPopup, PopupKey> for WaylandClientStatePtr {
@@ -521,13 +578,24 @@ impl Dispatch<xdg_popup::XdgPopup, PopupKey> for WaylandClientStatePtr {
                         .get_mut(&key.window)
                         .and_then(|host| host.shown.get_mut(&key.popup))
                     {
-                        popup.pending = Some(Bounds::new(
-                            point(
-                                parent_origin.x + px(x as f32),
-                                parent_origin.y + px(y as f32),
+                        let at = point(x, y);
+                        popup.pending = Some(Configured {
+                            bounds: Bounds::new(
+                                from_parent(parent_origin, at),
+                                size(px(width as f32), px(height as f32)),
                             ),
-                            size(px(width as f32), px(height as f32)),
-                        ));
+                            at,
+                        });
+                    }
+                });
+            }
+            xdg_popup::Event::Repositioned { token } => {
+                HOSTS.with_borrow_mut(|hosts| {
+                    if let Some(popup) = hosts
+                        .get_mut(&key.window)
+                        .and_then(|host| host.shown.get_mut(&key.popup))
+                    {
+                        popup.repositioned = Some(token);
                     }
                 });
             }
@@ -561,11 +629,22 @@ impl Dispatch<xdg_surface::XdgSurface, PopupKey> for WaylandClientStatePtr {
             let host = hosts.get_mut(&key.window)?;
             let popup = host.shown.get_mut(&key.popup)?;
             let placed = popup.pending.take()?;
-            popup.placed = Some(placed);
-            // Against what was asked, so GPUI's content follows the latest
-            // placement only.
+            popup.placed = Some(placed.bounds);
+            let answer = popup.placing.answer(popup.repositioned.take(), placed.at);
+            // The box waited where the popup was: it is shown at its new place
+            // now, without waiting for the frame asked for below.
+            if answer.latest
+                && popup.drawn
+                && let Some(geometry) = popup.placing.settled(popup.asked.content())
+            {
+                set_geometry(&popup.xdg_surface, geometry);
+                popup.surface.commit();
+                popup.placing.committed(geometry);
+            }
+            // Against what this answers, so that GPUI's content is moved as far
+            // as the compositor moved it.
             host.placements
-                .insert(key.popup, (popup.asked.geometry, placed));
+                .insert(key.popup, (answer.laid_out, placed.bounds));
             Some(host.window.clone())
         });
         // Drawn, at the place it got, in the frame this asks for.
