@@ -444,6 +444,7 @@ pub(crate) struct WaylandClientState {
     registrations: Vec<RegistrationToken>,
     common: Rc<RefCell<LinuxCommon>>,
     pub(crate) ime_enabled: Option<bool>,
+    held_key: crate::fast::held_key::HeldKey,
 }
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
@@ -1161,6 +1162,13 @@ impl WaylandClientStatePtr {
         }
     }
 
+    /// Whether the text input stays on until the key that is down comes up.
+    pub(super) fn ime_waits_for_key(&self) -> bool {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        state.ime_enabled == Some(true) && !state.composing && state.held_key.wait()
+    }
+
     pub(super) fn ime_enabled(&self) -> Option<bool> {
         let client = self.get_client();
         client.borrow().ime_enabled
@@ -1328,6 +1336,7 @@ impl WaylandClientState {
             // The events still on their way to the released keyboard are
             // dropped, the held key's release among them.
             self.repeat.stop();
+            self.held_key.give_up();
         }
     }
 
@@ -1692,6 +1701,7 @@ impl WaylandConnection {
             },
             registrations: Vec::new(),
             ime_enabled: None,
+            held_key: Default::default(),
         }));
 
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -2650,6 +2660,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.enter_token.take();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
                 state.repeat.stop();
+                state.held_key.give_up();
                 state.restore_cursor_after_hide();
 
                 if let Some(window) = keyboard_focused_window {
@@ -2716,9 +2727,21 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     return;
                 };
 
-                let keymap_state = state.keymap_state.as_ref().unwrap();
                 let keycode = Keycode::from(key + MIN_KEYCODE);
-                let keysym = keymap_state.key_get_one_sym(keycode);
+                let keysym = state
+                    .keymap_state
+                    .as_ref()
+                    .unwrap()
+                    .key_get_one_sym(keycode);
+                if key_state == wl_keyboard::KeyState::Pressed && !keysym.is_modifier_key() {
+                    if state.held_key.give_up() {
+                        drop(state);
+                        focused_window.update_ime_enabled();
+                        state = client.borrow_mut();
+                    }
+                    state.held_key.press(key);
+                }
+                let keymap_state = state.keymap_state.as_ref().unwrap();
 
                 match key_state {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
@@ -2784,9 +2807,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         });
 
                         state.repeat.release(keycode);
+                        let ime_waited = state.held_key.release(key);
 
                         drop(state);
                         focused_window.handle_input(input);
+                        if ime_waited {
+                            focused_window.update_ime_enabled();
+                        }
                     }
                     _ => {}
                 }
@@ -2911,6 +2938,11 @@ impl WaylandClientStatePtr {
                     return;
                 };
 
+                let composes = state
+                    .ime_pre_edit
+                    .as_ref()
+                    .is_some_and(|text| !text.is_empty());
+                let ime_waited = composes && state.held_key.give_up();
                 if let Some(text) = state.ime_pre_edit.take() {
                     let range = state.ime_pre_edit_range.take();
                     drop(state);
@@ -2929,6 +2961,9 @@ impl WaylandClientStatePtr {
                     state.ime_pre_edit_range = None;
                     drop(state);
                     window.handle_ime(ImeInput::DeleteText);
+                }
+                if ime_waited {
+                    window.update_ime_enabled();
                 }
             }
             _ => {}

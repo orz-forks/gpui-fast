@@ -1095,7 +1095,7 @@ impl WaylandWindowStatePtr {
         self.schedule_frame();
     }
 
-    fn update_ime_enabled(&self) {
+    pub(super) fn update_ime_enabled(&self) {
         let mut state = self.state.borrow_mut();
         if !state.active || crate::fast::guest::text_input_taken() {
             return;
@@ -1116,7 +1116,7 @@ impl WaylandWindowStatePtr {
 
         if ime_enabled {
             client.enable_ime();
-        } else {
+        } else if !client.ime_waits_for_key() {
             client.disable_ime();
         }
     }

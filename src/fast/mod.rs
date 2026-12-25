@@ -11,6 +11,8 @@
 pub(crate) mod composition;
 #[cfg(feature = "wayland")]
 pub mod guest;
+#[cfg(feature = "wayland")]
+pub(crate) mod held_key;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) mod popup_host;
 #[cfg(feature = "wayland")]
