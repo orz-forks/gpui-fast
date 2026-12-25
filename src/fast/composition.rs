@@ -1,6 +1,7 @@
 // Modified by Longbridge for gpui-fast.
 // Modified for parasol: drags leaving over a native surface are dispatched as elsewhere (PAR-4),
 // and deferred draws are hit in the order they are painted (PAR-89).
+// Modified for parasol: a producer's commits can show with the window's frame (PAR-109).
 //! Window composition: native views between GPUI's content and its overlays.
 //!
 //! Ported from zed-industries/zed#62379. A window paints one scene, as
@@ -347,6 +348,22 @@ pub trait PlatformSurfaceAttachment {
     }
     /// Updates whether the native surface participates in composition.
     fn set_visible(&self, visible: bool) -> Result<()>;
+    /// Has what the producer commits for new bounds show with the window's
+    /// next frame, which has to be on its way: call it as the window is laid
+    /// out. Content a producer cuts to the new bounds by itself would show in
+    /// the window's last frame first.
+    ///
+    /// `commit` runs just before the window commits that frame, and `committed`
+    /// right after. The producer commits nothing else in between. A second
+    /// call before the frame replaces the first, and hiding the surface drops
+    /// both.
+    fn commit_with_frame(
+        &self,
+        _commit: Box<dyn FnOnce()>,
+        _committed: Box<dyn FnOnce()>,
+    ) -> Result<()> {
+        bail!("commits with the window's frame are not supported")
+    }
     /// Whether GPUI forwards pointer input to a windowless consumer.
     /// OS-managed child views keep their native event path by default.
     fn input_forwarding(&self) -> bool {
@@ -913,6 +930,14 @@ impl PlatformSurfaceAttachment for ManagedPlatformSurface {
         self.visible.set(visible);
         self.geometry_dirty.set(true);
         Ok(())
+    }
+
+    fn commit_with_frame(
+        &self,
+        commit: Box<dyn FnOnce()>,
+        committed: Box<dyn FnOnce()>,
+    ) -> Result<()> {
+        self.platform_surface.commit_with_frame(commit, committed)
     }
 
     fn input_forwarding(&self) -> bool {
