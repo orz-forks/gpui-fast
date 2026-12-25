@@ -1,6 +1,7 @@
 // Modified by Longbridge for gpui-fast.
 // Modified for parasol: a blocked window learns that a drag ended, drags have a picture (PAR-4).
 // Modified for parasol: tells the guest module what goes to a window (PAR-46).
+// Modified for parasol: a producer's commits can show with the window's frame (PAR-109).
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
@@ -2118,6 +2119,8 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn draw(&self, scene: &Scene) {
+        // Dropped after the borrow below.
+        let _commits = crate::fast::composition::wayland::FrameCommits::begin(self);
         let mut state = self.borrow_mut();
         let state = &mut *state;
         let Some(renderer) = &mut state.renderer else {

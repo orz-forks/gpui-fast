@@ -1,6 +1,7 @@
 // Modified by Longbridge for gpui-fast.
 // Modified for parasol: drags over a composed surface go to its window (PAR-4).
 // Modified for parasol: knows its surfaces from those of others (PAR-46).
+// Modified for parasol: a producer's commits can show with the window's frame (PAR-109).
 //! Window composition on Wayland (zed-industries/zed#62379).
 //!
 //! Every composition surface other than the window's own `wl_surface` is a
@@ -336,6 +337,71 @@ struct WaylandNativeSurfaceState {
     parent_origin: Point<DevicePixels>,
     visible: bool,
     scale: Cell<f32>,
+    for_next_frame: Option<ForFrame>,
+}
+
+/// What `PlatformSurfaceAttachment::commit_with_frame` was given.
+struct ForFrame {
+    commit: Box<dyn FnOnce()>,
+    committed: Box<dyn FnOnce()>,
+}
+
+/// Synchronizes the native surfaces whose producers have something to commit
+/// with a frame of the window's, from before the window's commit until this is
+/// dropped after it.
+///
+/// NB: The producer commits each of its surfaces once in between. KWin (6.8)
+///     never applies a commit that comes to hold two of the same surface, as it
+///     does when a synchronized surface and its parent are each committed twice
+///     before the window is, and the window stays as it was for good.
+pub(crate) struct FrameCommits(Vec<(Rc<RefCell<WaylandNativeSurfaceState>>, Box<dyn FnOnce()>)>);
+
+impl FrameCommits {
+    /// Without a borrow of the window: the producers run in here, and as this
+    /// is dropped.
+    pub(crate) fn begin(window: &WaylandWindow) -> FrameCommits {
+        let composition = window.borrow().fast_composition.0.clone();
+        let surfaces: Vec<_> = composition
+            .borrow()
+            .native_surfaces
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut waiting = Vec::new();
+        for surface in surfaces {
+            let Some(ForFrame { commit, committed }) = surface.borrow_mut().for_next_frame.take()
+            else {
+                continue;
+            };
+            if let Some(subsurface) = &surface.borrow().subsurface.subsurface {
+                subsurface.set_sync();
+            }
+            commit();
+            waiting.push((surface, committed));
+        }
+        FrameCommits(waiting)
+    }
+}
+
+impl Drop for FrameCommits {
+    fn drop(&mut self) {
+        let mut backend = None;
+        for (surface, committed) in self.0.drain(..) {
+            let state = surface.borrow();
+            if let Some(subsurface) = &state.subsurface.subsurface {
+                subsurface.set_desync();
+            }
+            backend = state.subsurface.surface.backend().upgrade();
+            drop(state);
+            committed();
+        }
+        // What the producer commits next waits until this arrives.
+        if let Some(backend) = backend
+            && let Err(error) = backend.flush()
+        {
+            log::debug!("flushing the Wayland connection: {error}");
+        }
+    }
 }
 
 impl WaylandNativeSurfaceState {
@@ -401,8 +467,18 @@ impl PlatformSurfaceAttachment for WaylandNativeSurface {
             composition.borrow_mut().apply_order()
         } else {
             state.subsurface.detach();
+            state.for_next_frame = None;
             Ok(())
         }
+    }
+
+    fn commit_with_frame(
+        &self,
+        commit: Box<dyn FnOnce()>,
+        committed: Box<dyn FnOnce()>,
+    ) -> anyhow::Result<()> {
+        self.state.borrow_mut().for_next_frame = Some(ForFrame { commit, committed });
+        Ok(())
     }
 
     fn platform_handle(&self) -> anyhow::Result<Box<dyn Any>> {
@@ -805,6 +881,7 @@ pub(crate) fn create_native_surface(
         parent_origin: Point::default(),
         visible: true,
         scale: Cell::new(state.fast_composition.0.borrow().scale),
+        for_next_frame: None,
     }));
     state
         .fast_composition
