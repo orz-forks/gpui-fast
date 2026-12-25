@@ -1,4 +1,4 @@
-// Written for parasol (PAR-73).
+// Written for parasol (PAR-73, PAR-105).
 
 //! Pastes from the clipboard thread, over a real X server.
 //!
@@ -120,6 +120,12 @@ impl Program {
 
     /// Asks for the selection and reads the first answer to it.
     fn ask(&self, selection: Atom, target: Atom) -> (Atom, Vec<u8>) {
+        self.try_ask(selection, target)
+            .expect("the clipboard refused the paste")
+    }
+
+    /// Gives `None` if the clipboard refuses.
+    fn try_ask(&self, selection: Atom, target: Atom) -> Option<(Atom, Vec<u8>)> {
         self.x
             .conn
             .convert_selection(
@@ -135,8 +141,28 @@ impl Program {
             Event::SelectionNotify(event) => Some(event.property),
             _ => None,
         });
-        assert_ne!(property, NONE, "the clipboard refused the paste");
-        self.take_property()
+        (property != NONE).then(|| self.take_property())
+    }
+
+    /// The name, the type and the content of everything on offer besides the list itself.
+    fn all_on_offer(&self, selection: Atom) -> Vec<(String, Option<(String, Vec<u8>)>)> {
+        let name = |atom| {
+            let reply = self.x.conn.get_atom_name(atom).unwrap().reply().unwrap();
+            String::from_utf8(reply.name).unwrap()
+        };
+        let (type_, list) = self.ask(selection, self.atoms.TARGETS);
+        assert_eq!(type_, u32::from(AtomEnum::ATOM));
+        list.chunks_exact(4)
+            .map(|atom| Atom::from_ne_bytes(atom.try_into().unwrap()))
+            .filter(|target| *target != self.atoms.TARGETS)
+            .map(|target| {
+                let given = self.try_ask(selection, target);
+                (
+                    name(target),
+                    given.map(|(type_, bytes)| (name(type_), bytes)),
+                )
+            })
+            .collect()
     }
 
     /// Asks for what is too large for one request.
@@ -171,6 +197,28 @@ impl Program {
             }
             all.extend(part);
         }
+    }
+
+    /// Answers the request to save the clipboard before asking for anything, as KDE's manager does.
+    fn answer_early(&self) {
+        let request = self.event(|event| match event {
+            Event::SelectionRequest(event) => Some(*event),
+            _ => None,
+        });
+        let answer = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: request.sequence,
+            time: request.time,
+            requestor: request.requestor,
+            selection: request.selection,
+            target: request.target,
+            property: NONE,
+        };
+        self.x
+            .conn
+            .send_event(false, request.requestor, EventMask::NO_EVENT, answer)
+            .unwrap();
+        self.x.conn.flush().unwrap();
     }
 
     fn own(&self, selection: Atom) -> Window {
@@ -332,25 +380,7 @@ fn the_clipboard_manager_gets_all_of_it_before_parasol_ends() {
             *inner.handover_state.lock() == ManagerHandoverState::Finished
         }
     });
-    let request = manager.event(|event| match event {
-        Event::SelectionRequest(event) => Some(*event),
-        _ => None,
-    });
-    // KDE's answers before it asks for anything.
-    let answer = SelectionNotifyEvent {
-        response_type: SELECTION_NOTIFY_EVENT,
-        sequence: request.sequence,
-        time: request.time,
-        requestor: request.requestor,
-        selection: request.selection,
-        target: request.target,
-        property: NONE,
-    };
-    manager
-        .x
-        .conn
-        .send_event(false, request.requestor, EventMask::NO_EVENT, answer)
-        .unwrap();
+    manager.answer_early();
     manager.begin(atoms.CLIPBOARD, format, LARGE);
     let mut pasted = Vec::new();
     loop {
@@ -364,4 +394,100 @@ fn the_clipboard_manager_gets_all_of_it_before_parasol_ends() {
     }
     assert!(pasted == bytes);
     assert!(handover.join().unwrap(), "parasol would have ended early");
+}
+
+/// A program may take any format of the list, and ask for no other.
+#[test]
+#[ignore = "needs an X server of its own in DISPLAY"]
+fn everything_on_offer_can_be_had() {
+    let _guard = ONE_AT_A_TIME.lock();
+    let owner = Owner::new();
+    let clipboard = Clipboard {
+        inner: Arc::clone(&owner.inner),
+    };
+    let program = Program::new();
+    let given = |type_: &str, bytes: &[u8]| Some((type_.to_owned(), bytes.to_vec()));
+    // A marker, which the clipboard manager's specification has answered like this.
+    let marker = ("SAVE_TARGETS".to_owned(), given("NULL", b""));
+
+    let text = "short, 短い";
+    let item = ClipboardItem::new_string(text.to_owned());
+    for (kind, selection) in [
+        (ClipboardKind::Clipboard, owner.inner.atoms.CLIPBOARD),
+        (ClipboardKind::Primary, owner.inner.atoms.PRIMARY),
+    ] {
+        clipboard.set(&item, kind, WaitConfig::None).unwrap();
+        let mut expected = vec![marker.clone()];
+        expected.extend(
+            [
+                "UTF8_STRING",
+                "text/plain;charset=utf-8",
+                "text/plain;charset=UTF-8",
+            ]
+            .map(|format| (format.to_owned(), given(format, text.as_bytes()))),
+        );
+        assert_eq!(program.all_on_offer(selection), expected);
+    }
+
+    for format in ImageFormat::iter() {
+        let image = Image::from_bytes(format, pattern(100, 0));
+        let item = ClipboardItem::new_image(&image);
+        clipboard
+            .set(&item, ClipboardKind::Clipboard, WaitConfig::None)
+            .unwrap();
+        let type_ = format.mime_type();
+        assert_eq!(
+            program.all_on_offer(owner.inner.atoms.CLIPBOARD),
+            [
+                marker.clone(),
+                (type_.to_owned(), given(type_, &image.bytes))
+            ]
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs an X server of its own in DISPLAY"]
+fn a_long_text_can_be_had_by_each_of_its_names() {
+    let _guard = ONE_AT_A_TIME.lock();
+    let owner = Owner::new();
+    let atoms = owner.inner.atoms;
+    let bytes = pattern(LARGE, 0);
+    owner.copy(bytes.clone(), atoms.UTF8_STRING, ClipboardKind::Secondary);
+    let program = Program::new();
+    for target in [atoms.UTF8_STRING, atoms.UTF8_MIME_0, atoms.UTF8_MIME_1] {
+        program.begin(atoms.SECONDARY, target, LARGE);
+        // Each part has the type that was asked for.
+        assert!(program.rest(target) == bytes);
+    }
+}
+
+/// One that asks for the marker has not got the content yet.
+#[test]
+#[ignore = "needs an X server of its own in DISPLAY"]
+fn the_marker_does_not_end_the_handover_to_the_clipboard_manager() {
+    let _guard = ONE_AT_A_TIME.lock();
+    let owner = Owner::new();
+    let atoms = owner.inner.atoms;
+    let manager = Program::new();
+    manager.own(atoms.CLIPBOARD_MANAGER);
+    owner.copy(
+        b"text".to_vec(),
+        atoms.UTF8_STRING,
+        ClipboardKind::Clipboard,
+    );
+    let handover = std::thread::spawn({
+        let inner = Arc::clone(&owner.inner);
+        move || inner.ask_clipboard_manager_to_request_our_data()
+    });
+    manager.answer_early();
+    manager.try_ask(atoms.CLIPBOARD, atoms.SAVE_TARGETS);
+    // The answer goes out before the handover is thought about.
+    manager.ask(atoms.CLIPBOARD, atoms.TARGETS);
+    let state = || *owner.inner.handover_state.lock() == ManagerHandoverState::Finished;
+    assert!(!state(), "parasol would have ended without giving the text");
+    let (_, text) = manager.ask(atoms.CLIPBOARD, atoms.UTF8_STRING);
+    assert_eq!(text, b"text");
+    handover.join().unwrap().unwrap();
+    assert!(state());
 }

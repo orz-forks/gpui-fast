@@ -15,7 +15,8 @@
  */
 // Modified for parasol: images are written to the clipboard (PAR-56), and what
 // is too large for one request to the X server is given in parts, which also
-// have more time as they are read (PAR-73).
+// have more time as they are read (PAR-73). What is on offer is also given
+// (PAR-105).
 
 // More info about using the clipboard on X11:
 // https://tronche.com/gui/x/icccm/sec-2.html#s-2.6
@@ -69,6 +70,7 @@ x11rb::atom_manager! {
         SAVE_TARGETS,
         TARGETS,
         ATOM,
+        NULL,
         INCR,
 
         UTF8_STRING,
@@ -702,6 +704,20 @@ impl Inner {
         Ok(false)
     }
 
+    /// The targets a program gets this data for. Both the list of what is on offer and the
+    /// answers go by them, as a program may ask for any one on the list (ICCCM 2.6.2).
+    fn targets_of(&self, data: &ClipboardData) -> Vec<Atom> {
+        if data.format == self.atoms.UTF8_STRING {
+            vec![
+                self.atoms.UTF8_STRING,
+                self.atoms.UTF8_MIME_0,
+                self.atoms.UTF8_MIME_1,
+            ]
+        } else {
+            vec![data.format]
+        }
+    }
+
     fn handle_selection_request(
         &self,
         event: SelectionRequestEvent,
@@ -738,13 +754,7 @@ impl Inner {
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
                 for data in data_list {
-                    targets.push(data.format);
-                    if data.format == self.atoms.UTF8_STRING {
-                        // When we are storing a UTF8 string,
-                        // add all equivalent formats to the supported targets
-                        targets.push(self.atoms.UTF8_MIME_0);
-                        targets.push(self.atoms.UTF8_MIME_1);
-                    }
+                    targets.extend(self.targets_of(data));
                 }
             }
             self.server
@@ -760,11 +770,29 @@ impl Inner {
                 .map_err(into_unknown)?;
             self.server.conn.flush().map_err(into_unknown)?;
             success = true;
+        } else if event.target == self.atoms.SAVE_TARGETS {
+            // It is in the list to tell the clipboard manager that this program hands the
+            // clipboard over. Asked for, it is to be answered as a target with a side effect
+            // is: https://wiki.freedesktop.org/ClipboardManager/ and ICCCM 2.6.3.
+            self.server
+                .conn
+                .change_property32(
+                    PropMode::REPLACE,
+                    event.requestor,
+                    event.property,
+                    self.atoms.NULL,
+                    &[],
+                )
+                .map_err(into_unknown)?;
+            success = true;
         } else {
             log::trace!("Handling request for (probably) the clipboard contents.");
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
-                success = match data_list.iter().find(|d| d.format == event.target) {
+                let asked_for = data_list
+                    .iter()
+                    .find(|data| self.targets_of(data).contains(&event.target));
+                success = match asked_for {
                     Some(data) => {
                         let sent = self.server.conn.change_property8(
                             PropMode::REPLACE,
@@ -781,7 +809,12 @@ impl Inner {
                             // An error would end the thread that serves the clipboard, and with
                             // it every later copy.
                             Err(ConnectionError::MaximumRequestLengthExceeded) => {
-                                let begun = self.begin_transfer(&event, data.clone())?;
+                                // Each part has the type that was asked for, too.
+                                let data = ClipboardData {
+                                    bytes: Arc::clone(&data.bytes),
+                                    format: event.target,
+                                };
+                                let begun = self.begin_transfer(&event, data)?;
                                 let has_begun = begun.is_some();
                                 if has_begun {
                                     answer = Answer::InParts;
@@ -1102,10 +1135,12 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 let handover_state = context.handover_state.lock();
                 if *handover_state == ManagerHandoverState::InProgress {
                     // Only set written, when the actual contents were written,
-                    // not just a response to what TARGETS we have.
+                    // not just a response to what TARGETS we have, or to its marker.
                     if answer == Answer::InParts {
                         context.handover_cv.notify_all();
-                    } else if event.target != context.atoms.TARGETS {
+                    } else if ![context.atoms.TARGETS, context.atoms.SAVE_TARGETS]
+                        .contains(&event.target)
+                    {
                         log::trace!("The contents were written to the clipboard manager.");
                         written = true;
                         // if we have written and notified, make sure to notify that we are done
